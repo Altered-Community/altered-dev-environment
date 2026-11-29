@@ -41,6 +41,7 @@ var repoUrls = new Dictionary<string, string>
 {
     ["AlteredAuth"] = "https://github.com/Altered-Re-Union/AlteredAuth.git",
     ["altered-core-decks-api"] = "https://github.com/Altered-Community/altered-core-decks-api.git",
+    ["DeckApi"] = "https://github.com/Altered-Re-Union/DeckApi.git",
     ["altered-core-cards-api"] = "https://github.com/Altered-Community/altered-core-cards-api.git",
     ["altered-core-collection-api"] = "https://github.com/Altered-Community/altered-core-collection-api.git",
     ["AlteredOwnership"] = "https://github.com/Altered-Re-Union/AlteredOwnership.git",
@@ -259,6 +260,93 @@ if (Enabled("decks"))
                 Console.WriteLine($"[altered] decks admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
                 await Task.Delay(TimeSpan.FromSeconds(3), ct);
             }
+        }
+    });
+}
+
+// ===========================================================================
+// deckapi — DeckApi (local). C# (.NET 10) replacement of the PHP decks-api, the decks
+// API altered-draft uses in prod. Own Postgres. Built from the repo's build/Dockerfile
+// `app` stage (compiled, no source bind mount: restart the resource to rebuild), run in
+// Development so it applies its EF migrations on startup, accepts plain-HTTP Keycloak
+// metadata and the HS256 dev tokens (Auth:DevSigningKey).
+//   - Keycloak: the local realm. Tokens need the read-decks / write-deck scopes, which
+//     the realm grants to every client as default optional scopes.
+//   - Cards: the prod uniques-search-api (public). The local `uniques` service serves
+//     the same prod index, but its first cargo build is slow and DeckApi loads its
+//     catalog at boot. Override with "DeckApi:UniquesSearchUrl" in appsettings.Local.json.
+//   - Legacy sync: when `decks` is enabled, DeckApi replays its writes on the LOCAL PHP
+//     decks-api and pulls the decks changed there, like prod does with
+//     decks.alteredcore.org. Both validate the same local tokens (DeckApi forwards the
+//     caller's bearer). Never the prod one: it rejects local tokens and must not get
+//     test writes.
+//   - Sealed pools: altered-draft on the host (alteredDraftUrl, see decks).
+// ===========================================================================
+if (Enabled("deckapi"))
+{
+    var deckApiRepo = Repo("DeckApi");
+
+    var deckApiPgPassword = builder.AddParameter("altered-deckapi-db-password", "altereddev", secret: true)
+        .WithInitialState(Hidden("Parameter"));
+    var deckApiPg = builder.AddPostgres("altered-deckapi-pg", password: deckApiPgPassword)
+        .WithDataVolume("altered-deckapi-pg-data");
+    var deckApiDb = deckApiPg.AddDatabase("altered-deckapi-db", "deckapi")
+        .WithInitialState(Hidden("Database"));
+
+    var deckApi = builder.AddDockerfile("altered-deckapi", deckApiRepo, "build/Dockerfile", stage: "app")
+        // Host port 8006: 8001-8005 are decks, collection, ownership, uniques-ui, uniques.
+        .WithHttpEndpoint(port: 8006, targetPort: 8080, name: "http")
+        .WithContainerRuntimeArgs("--add-host", "auth.altered.local.gd:host-gateway")
+        .WithContainerRuntimeArgs("--add-host", "host.docker.internal:host-gateway")
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
+        .WithEnvironment("ConnectionStrings__decks", deckApiDb)
+        .WithEnvironment("Database__MigrateOnStartup", "true")
+        .WithEnvironment("Keycloak__BaseUrl", AuthUrl)
+        .WithEnvironment("Keycloak__Realm", "players")
+        .WithEnvironment("Auth__RequireDeckScopes", "true")
+        .WithEnvironment("UniquesSearch__BaseUrl", builder.Configuration["DeckApi:UniquesSearchUrl"] ?? "https://search.altered.re")
+        .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
+        // Container-network alias of the local PHP decks-api (see the header); empty disables the sync.
+        .WithEnvironment("Legacy__BaseUrl", Enabled("decks") ? "http://altered-decks-api" : "")
+        // The PHP dev server can take a few seconds on a cold Symfony cache (prod default: 2 s).
+        .WithEnvironment("Legacy__TimeoutMs", "5000")
+        .WithEnvironment("GameApi__BaseUrl", "")
+        .WithEnvironment("ApiKeys__Maintenance", "dev-maintenance-key")
+        .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
+        .WithReference(deckApiDb)
+        .WaitFor(deckApiDb)
+        .WithHttpHealthCheck("/healthz")
+        .WithUrl("http://deckapi.altered.local.gd:8006/api/formats", "formats");
+
+    // Start after Keycloak (JWKS) when it's enabled. Edge only to the PHP decks-api:
+    // the legacy sync is best-effort (pending writes are retried on the next listing).
+    if (authApp is not null) deckApi.WaitFor(authApp);
+    if (decksApp is not null) deckApi.WithReferenceRelationship(decksApp.Resource);
+
+    deckApiPg.WithParentRelationship(deckApi.Resource);
+
+    // Alice as a DeckApi admin (GET /api/admin/*), keyed on her fixed Keycloak id — same
+    // idempotent UPSERT as the decks seed. DeckApi migrates before it starts listening,
+    // so the users table exists once the health check passes.
+    const string deckApiAdminSeedSql =
+        "INSERT INTO users (id, keycloak_id, email, username, created_at, is_admin) " +
+        "VALUES (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'alice@example.test', 'alice', now(), true) " +
+        "ON CONFLICT (keycloak_id) DO UPDATE SET is_admin = true;";
+
+    deckApi.OnResourceReady(async (_, _, ct) =>
+    {
+        var connectionString = await deckApiDb.Resource.ConnectionStringExpression.GetValueAsync(ct);
+        try
+        {
+            await using var conn = new NpgsqlConnection(connectionString);
+            await conn.OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand(deckApiAdminSeedSql, conn);
+            await cmd.ExecuteNonQueryAsync(ct);
+            Console.WriteLine("[altered] deckapi admin seed applied.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[altered] deckapi admin seed FAILED ({ex.Message}).");
         }
     });
 }
@@ -710,7 +798,7 @@ if (Enabled("uniques-ui"))
 // DBs themselves. Connections are pre-seeded read-only via env vars; only the
 // enabled services' DBs are added. Dev credentials match each DB resource.
 // ===========================================================================
-if (Enabled("decks") || Enabled("collection") || Enabled("ownership") || Enabled("website"))
+if (Enabled("decks") || Enabled("deckapi") || Enabled("collection") || Enabled("ownership") || Enabled("website"))
 {
     var dbgateConnections = new List<string>();
     var dbgate = builder.AddContainer("altered-dbgate", "dbgate/dbgate")
@@ -727,6 +815,18 @@ if (Enabled("decks") || Enabled("collection") || Enabled("ownership") || Enabled
             .WithEnvironment("PASSWORD_decks", "altereddev")
             .WithEnvironment("DATABASE_decks", "altered_deck")
             .WithEnvironment("ENGINE_decks", "postgres@dbgate-plugin-postgres");
+    }
+
+    if (Enabled("deckapi"))
+    {
+        dbgateConnections.Add("deckapi");
+        dbgate.WithEnvironment("LABEL_deckapi", "deckapi (postgres)")
+            .WithEnvironment("SERVER_deckapi", "altered-deckapi-pg")
+            .WithEnvironment("PORT_deckapi", "5432")
+            .WithEnvironment("USER_deckapi", "postgres")
+            .WithEnvironment("PASSWORD_deckapi", "altereddev")
+            .WithEnvironment("DATABASE_deckapi", "deckapi")
+            .WithEnvironment("ENGINE_deckapi", "postgres@dbgate-plugin-postgres");
     }
 
     if (Enabled("collection"))
