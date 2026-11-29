@@ -523,7 +523,7 @@ if (Enabled("website"))
     // website container — built from the repo Dockerfile (php:8.4.27-apache), source
     // bind-mounted like the compose. config.local.php is bind-mounted from the
     // AppHost-managed dev config (overrides the user's checkout copy), which wires
-    // DB + local Keycloak + local decks-api. Needs the same Keycloak host-gateway
+    // DB + local Keycloak + local DeckApi. Needs the same Keycloak host-gateway
     // override as decks: the server-side OAuth code/token exchange calls Keycloak
     // at the public *.local.gd URL, which would otherwise resolve to the container
     // itself. Browser → website goes through the Aspire proxy on :18181, and the
