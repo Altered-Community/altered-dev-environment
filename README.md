@@ -33,6 +33,7 @@ is also printed in the console).
 |-------------|-----------------------------------|--------|-------|
 | `altered-auth`      | http://auth.altered.local.gd:18080    | local  | Keycloak, realm `players`, admin `admin`/`admin` |
 | `altered-decks-api` | http://decks.altered.local.gd:8001 (or http://localhost:8001) | local | Symfony/FrankenPHP + Postgres; admin at `/admin/login` |
+| `altered-deckapi` | http://deckapi.altered.local.gd:8006 (or http://localhost:8006) | local | DeckApi (C#/.NET 10) + Postgres: the decks API altered-draft uses in prod; synced with the local `altered-decks-api` |
 | `altered-collection-api` | http://collection.altered.local.gd:8002 (or http://localhost:8002) | local | Symfony/API Platform/FrankenPHP + Postgres; docs at `/api/docs` |
 | `altered-website`   | http://website.altered.local.gd:18181 (or http://localhost:18181) | local | Plain PHP/Apache + MariaDB; Keycloak SSO via the `main-site` client |
 | `altered-uniques-api` | http://uniques.altered.local.gd:8005 (or http://localhost:8005) | local | Rust in-memory search over **Unique** cards (`/api/v2/*`); no DB/auth. Standalone — NOT the prod cards API |
@@ -73,6 +74,27 @@ If altered-draft isn't running, nothing breaks: decks-api just can't verify the 
 sealed decks report *"Could not verify your sealed pool"* and stay invalid — every other
 format is unaffected. (Without this setting decks-api would call the **prod** altered-draft
 with a local-realm token, which is always rejected — same result.)
+
+### deckapi (DeckApi)
+
+`altered-deckapi` is [Altered-Re-Union/DeckApi](https://github.com/Altered-Re-Union/DeckApi), the C# replacement
+of the PHP decks-api (same routes and JSON shapes). It is built from the repo's `build/Dockerfile` (`app` stage,
+compiled: restart the resource to pick up a code change) and runs in `Development`, so it applies its EF
+migrations on startup and accepts plain-HTTP Keycloak metadata. Its Postgres keeps its data in the
+`altered-deckapi-pg-data` volume and shows up in DbGate as `deckapi`.
+
+- **Auth**: the local realm. Tokens need the `read-decks` / `write-deck` scopes (as in prod); the realm gives
+  them to every client as default optional scopes, so a client just has to request them.
+- **Cards**: the prod uniques-search-api (`https://search.altered.re`, public). DeckApi loads its catalog at boot
+  and the local `uniques` service needs a slow first cargo build, so it is not the default. Override with
+  `"DeckApi": { "UniquesSearchUrl": "http://altered-uniques-api:8080" }` in `appsettings.Local.json`.
+- **Sync with the old API**: when `decks` is enabled, DeckApi replays its writes on the **local** PHP decks-api
+  and pulls the decks created or changed there on each listing, exactly like prod does with
+  decks.alteredcore.org. Both validate the same local tokens (DeckApi forwards the caller's bearer). Disable
+  `decks` and the sync is off.
+- **Sealed pools**: altered-draft on the host, same `AlteredDraftUrl` as decks-api.
+- **Admin**: alice is upserted as a DeckApi admin (`GET /api/admin/*`) on every start.
+- **Keys**: maintenance endpoints take `X-Api-Key: dev-maintenance-key`, altered-bga-api's read-any-deck key is `dev-bga-key`.
 
 ### website
 
