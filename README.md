@@ -115,10 +115,13 @@ website checkout's own copy. That one file is where the wiring lives:
   The alice/bob test users log in here too. The site does the auth-code/token
   exchange server-side, so its container gets the same `auth.altered.local.gd`
   host-gateway override as decks.
-- **decks** — `DECKS_API_URL` points at the **local** decks-api over the Aspire
-  network (server-side calls only). The site forwards the user's Keycloak access
-  token, which decks validates against the same realm. cards/cdn/collection stay on
-  **prod** (not wired locally yet).
+- **decks** — `DECKS_API_URL` points at the **local DeckApi** (`altered-deckapi:8080`)
+  over the Aspire network (server-side calls only), like prod. The site forwards the
+  user's Keycloak access token (it requests the `read-decks` / `write-deck` scopes),
+  which DeckApi validates against the same realm. DeckApi syncs with the local PHP
+  decks-api, so decks created there still show up. `DECKS_API_MAINTENANCE_KEY` is
+  DeckApi's dev maintenance key, so the admin *Uniques format* page notifies it of the
+  Frontier season. cards/cdn stay on **prod** (not wired locally yet).
 - **admins** — like decks, the AppHost runs (in-process, once the DB is ready — no
   separate dashboard resource) an idempotent UPSERT that makes **alice** a website
   admin, keyed on her fixed Keycloak `sub`. Admin access is group-based, so she's

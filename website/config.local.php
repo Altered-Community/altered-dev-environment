@@ -29,7 +29,7 @@ define('DB_PREFIX', 'dev_'); // must match the DB_PREFIX the init script ran wit
 // server-side auth-code/token exchange reaches Keycloak at the same URL the
 // browser used. Scopes: openid (id_token for logout) + profile/email (pseudo +
 // identity) + the decks read/write scopes so the access token works against the
-// local decks-api.
+// local DeckApi.
 define('KC_URL',           'http://auth.altered.local.gd:18080');
 define('KC_REALM',         'players');
 define('KC_CLIENT_ID',     'main-site');
@@ -63,9 +63,9 @@ define('GITHUB_APP_PRIVATE_KEY', '');
 define('GITHUB_REPO', 'owner/community-feedback');
 
 // ─── External APIs ────────────────────────────────────────────────────────────
-// decks + collection → LOCAL apis, reached over the Aspire network by resource
+// decks (DeckApi) + collection → LOCAL apis, reached over the Aspire network by resource
 // name (server-side PHP calls only; the browser never hits them directly).
-// Assumes the "decks" and "collection" services are enabled. The local collection
+// Assumes the "deckapi" and "collection" services are enabled. The local collection
 // DB starts empty, so collection pages show no data until some is added.
 // cards/cdn stay on prod (cards reads the same prod API decks-api itself uses).
 define('CARDS_API_URL',     'https://cards.alteredcore.org');
@@ -76,7 +76,13 @@ define('CARDS_API_URL',     'https://cards.alteredcore.org');
 // Defined once only: PHP 8 warns on a redefined constant, and on screen that warning
 // is sent before the headers, which breaks every session_*() call of the page.
 define('UNIQUES_API_URL',   'http://localhost:8005');
-define('DECKS_API_URL',     'http://altered-decks-api:80');
+// Decks: DeckApi (the decks API prod uses), container port 8080. It syncs with the local PHP
+// decks-api (altered-decks-api:80), so the decks created there still show up. Assumes the
+// "deckapi" service is enabled.
+define('DECKS_API_URL',     'http://altered-deckapi:8080');
+// DeckApi's ApiKeys:Maintenance (set by the AppHost): the admin "Uniques format" page notifies
+// DeckApi of the Frontier season picked there.
+define('DECKS_API_MAINTENANCE_KEY', 'dev-maintenance-key');
 define('CDN_URL',           'https://cdn.alteredcore.org');
 // Server-side proxy target: reach the ownership container by its Aspire network
 // alias (host 8003 -> container 8080), same pattern as decks/collection above.
