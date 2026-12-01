@@ -752,7 +752,7 @@ if (Enabled("uniques"))
     var uniquesRepo = Repo("uniques-search-api");
     var uniquesIndexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
         ? customIndexUrl
-        : "https://altered-search-artefacts-prod.s3.fr-par.scw.cloud/full_index.tar.zst";
+        : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst";
 
     var uniquesApi = builder.AddDockerfile("altered-uniques-api", Path.Combine(uniquesRepo, "docker", "dev"))
         .WithBindMount(uniquesRepo, "/app")

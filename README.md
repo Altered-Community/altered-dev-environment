@@ -229,7 +229,7 @@ in DbGate. Two things to know:
   `altered-uniques-api-target` volume (first build is slow, like decks; later starts
   are fast).
 - **Index** — the **same archive prod serves**:
-  `https://altered-search-artefacts-prod.s3.fr-par.scw.cloud/full_index.tar.zst`
+  `https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst`
   (~77 MB, uniques + non-uniques). The server fetches it itself over HTTPS at every
   start (`INDEX__SOURCE=http`, no credentials, nothing cached on disk), so the local
   search always runs on the current prod data. Overrides, in `appsettings.Local.json`:
