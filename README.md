@@ -22,6 +22,12 @@ The scripts check the prerequisites — **.NET 10 SDK**, **Aspire CLI**, **Docke
 and offer to install any that are missing (you confirm each one). If you already
 have everything, you can also just `aspire run`.
 
+The AppHost is on **Aspire 17**: a file-based `apphost.cs` referencing `Aspire.Hosting.AppHost` (the old
+`Aspire.AppHost.Sdk` is obsolete), so the dashboard and the orchestrator come from the **Aspire CLI 17**
+(`aspire update --self`, or `dotnet tool update -g aspire.cli`). `aspire start` runs it in the background and
+`aspire stop` shuts it down cleanly, containers included (killing the process leaves them running).
+Every Postgres is pinned to **17.6**: Aspire 17 defaults to postgres 18, which refuses the existing data volumes.
+
 The first run builds the Keycloak (custom) and decks-api images and installs the
 PHP dependencies into a volume — it takes a few minutes. Later runs are fast.
 The Aspire dashboard opens in your browser automatically once it's ready (the URL

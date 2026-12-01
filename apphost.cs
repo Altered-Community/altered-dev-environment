@@ -1,9 +1,12 @@
-#:sdk Aspire.AppHost.Sdk@13.3.5
-#:package Aspire.Hosting.PostgreSQL@13.3.5
-#:package Aspire.Hosting.MySql@13.3.5
-#:package Aspire.Hosting.Redis@13.3.5
+// Aspire 17: the AppHost SDK is obsolete (ASPIRE012); a file-based AppHost references the hosting packages
+// and gets the dashboard + orchestrator (DCP) from the Aspire CLI bundle, i.e. `aspire run`.
+#:package Aspire.Hosting.AppHost@17.0.0
+#:package Aspire.Hosting.Dotnet@17.0.0
+#:package Aspire.Hosting.PostgreSQL@17.0.0
+#:package Aspire.Hosting.MySql@17.0.0
+#:package Aspire.Hosting.Redis@17.0.0
 #:package Npgsql@10.0.3
-#:package MySqlConnector@2.4.0
+#:package MySqlConnector@2.6.2
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -65,6 +68,11 @@ IResource? websiteDbResource = null;
 // The uniques API resource, captured so the demo-ui can declare a graph relationship to
 // it (browser-side runtime dependency — edge only, no startup gating).
 IResource? uniquesApiResource = null;
+
+// Postgres major version of every project DB. Aspire 17 defaults to postgres 18, which refuses the data
+// volumes created by earlier versions of this AppHost (postgres 17): keep 17 until the volumes are migrated
+// (pg_upgrade, or dump + restore) together.
+const string PostgresImageTag = "17.6";
 
 // ===========================================================================
 // auth — Keycloak (local), built from AlteredAuth/build/Dockerfile so it carries
@@ -156,6 +164,7 @@ if (Enabled("decks"))
     var decksPgPassword = builder.AddParameter("altered-decks-db-password", "altereddev", secret: true)
         .WithInitialState(Hidden("Parameter")); // dev secret — keep it out of the graph
     var decksPg = builder.AddPostgres("altered-decks-pg", password: decksPgPassword)
+        .WithImageTag(PostgresImageTag)
         .WithDataVolume("altered-decks-pg-data"); // persist the DB across restarts
     // AddDatabase auto-creates the DB on the server; we hide its node so only the
     // Postgres instance shows in the graph (the database stays fully functional).
@@ -289,6 +298,7 @@ if (Enabled("deckapi"))
     var deckApiPgPassword = builder.AddParameter("altered-deckapi-db-password", "altereddev", secret: true)
         .WithInitialState(Hidden("Parameter"));
     var deckApiPg = builder.AddPostgres("altered-deckapi-pg", password: deckApiPgPassword)
+        .WithImageTag(PostgresImageTag)
         .WithDataVolume("altered-deckapi-pg-data");
     var deckApiDb = deckApiPg.AddDatabase("altered-deckapi-db", "deckapi")
         .WithInitialState(Hidden("Database"));
@@ -366,6 +376,7 @@ if (Enabled("collection"))
     var collectionPgPassword = builder.AddParameter("altered-collection-db-password", "altereddev", secret: true)
         .WithInitialState(Hidden("Parameter")); // dev secret — keep it out of the graph
     var collectionPg = builder.AddPostgres("altered-collection-pg", password: collectionPgPassword)
+        .WithImageTag(PostgresImageTag)
         .WithDataVolume("altered-collection-pg-data");
     var collectionDb = collectionPg.AddDatabase("altered-collection", "altered_collection")
         .WithInitialState(Hidden("Database")); // hide the DB node; instance stays visible
@@ -434,6 +445,7 @@ if (Enabled("ownership"))
     var ownershipPgPassword = builder.AddParameter("altered-ownership-db-password", "altereddev", secret: true)
         .WithInitialState(Hidden("Parameter")); // dev secret — keep it out of the graph
     var ownershipPg = builder.AddPostgres("altered-ownership-pg", password: ownershipPgPassword)
+        .WithImageTag(PostgresImageTag)
         .WithDataVolume("altered-ownership-pg-data");
     // The app expects ConnectionStrings__ownershipdb; the DB name is "ownershipdb"
     // (Program.cs / Aspire conventions). Hide the database node like the others.
