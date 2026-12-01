@@ -13,6 +13,11 @@
     "IndexUrl": "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst"
   },
 
+  "//Bga": "Optional. UniquesSearchUrl: uniques-search-api used by bga-api when the local uniques service is off (default: prod).",
+  "Bga": {
+    "UniquesSearchUrl": ""
+  },
+
   "//RepoPaths": "Optional. Checkouts that are not in ReposDirectory, by repo name.",
   "RepoPaths": {
     "CardApi": ""

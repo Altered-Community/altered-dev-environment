@@ -41,6 +41,7 @@ is also printed in the console).
 | `altered-decks-api` | http://decks.altered.local.gd:8001 (or http://localhost:8001) | local | Symfony/FrankenPHP + Postgres; admin at `/admin/login` |
 | `altered-deckapi` | http://deckapi.altered.local.gd:8006 (or http://localhost:8006) | local | DeckApi (C#/.NET 10) + Postgres: the decks API altered-draft uses in prod; synced with the local `altered-decks-api` |
 | `altered-cardapi` | http://cardapi.altered.local.gd:8008 (or http://localhost:8008) | local | CardApi (C#/.NET 11) + Postgres: card referential, formats and ban lists, Frontier pools, Deckfmt, search index builds. Seeded from the latest CardsData release; no GitHub, no object storage |
+| `altered-bga-api` | http://localhost:8007 | local | The gateway Board Game Arena calls (C#) + Postgres (EF migrations image runs first); decks from DeckApi |
 | `altered-collection-api` | http://collection.altered.local.gd:8002 (or http://localhost:8002) | local | Symfony/API Platform/FrankenPHP + Postgres; docs at `/api/docs` |
 | `altered-website`   | http://website.altered.local.gd:18181 (or http://localhost:18181) | local | Plain PHP/Apache + MariaDB; Keycloak SSO via the `main-site` client |
 | `altered-uniques-api` | http://uniques.altered.local.gd:8005 (or http://localhost:8005) | local | Rust in-memory search over **Unique** cards (`/api/v2/*`); no DB/auth. Standalone — NOT the prod cards API |
@@ -131,6 +132,20 @@ pushes its releases to the CardsData repo and publishes to an object storage buc
 - **Admin**: `X-Api-Key: dev-admin-key`, plus `X-Actor: <name>` on writes.
 - **Checkout**: `"RepoPaths": { "CardApi": "C:/…/CardApi" }` in `appsettings.Local.json` when it is not in
   `ReposDirectory` (works for any repo).
+
+### bga (altered-bga-api)
+
+`altered-bga-api` is the gateway Board Game Arena calls. Built from the repo's `build/Dockerfile` (`app` stage); its
+schema is applied first by the `migrations` stage, run as the one-shot `altered-bga-migrations`. Its Postgres keeps
+its data in the `altered-bga-pg-data` volume and shows up in DbGate as `bga`.
+
+- **Decks**: `/api/bga/decks`, `/api/bga/decks/{id}` and `/api/bga/cards/{ref}` come from DeckApi, with format
+  inclusion (standard ⊃ frontier ⊃ nuc, singleton ⊃ singleton_nuc, sandbox ⊃ all but test), reading any deck with
+  DeckApi's dev Bga key (`dev-bga-key`). Everything else is forwarded to DeckApi (the local PHP decks-api, or prod,
+  when DeckApi is off).
+- **Cards**: the local uniques API when it runs, otherwise `Bga:UniquesSearchUrl` (default: prod).
+- **Alt arts**: AlteredOwnership (deck choices pinned, ownership checked). **Sealed**: altered-draft on the host.
+- Call it with a player's token: `curl -H "Authorization: Bearer <token>" "http://localhost:8007/api/bga/decks?eventFormat=STANDARD"`.
 
 ### website
 

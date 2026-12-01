@@ -46,6 +46,7 @@ var repoUrls = new Dictionary<string, string>
     ["altered-core-decks-api"] = "https://github.com/Altered-Community/altered-core-decks-api.git",
     ["DeckApi"] = "https://github.com/Altered-Re-Union/DeckApi.git",
     ["CardApi"] = "https://github.com/Altered-Re-Union/CardApi.git",
+    ["altered-bga-api"] = "https://github.com/Altered-Re-Union/altered-bga-api.git",
     ["altered-core-cards-api"] = "https://github.com/Altered-Community/altered-core-cards-api.git",
     ["altered-core-collection-api"] = "https://github.com/Altered-Community/altered-core-collection-api.git",
     ["AlteredOwnership"] = "https://github.com/Altered-Re-Union/AlteredOwnership.git",
@@ -74,6 +75,10 @@ IResource? uniquesApiResource = null;
 // Deckfmt, search index) and serves at /storage/public/. Null when the cardapi service is off.
 string? cardApiPublicDir = null;
 IResource? cardApiResource = null;
+
+// Services bga-api talks to, captured for its graph edges (null when off).
+IResource? deckApiResource = null;
+IResource? ownershipResource = null;
 const string CardApiStorageUrl = "http://altered-cardapi:8080/storage/public";
 
 // Postgres major version of every project DB. Aspire 17 defaults to postgres 18, which refuses the data
@@ -429,6 +434,7 @@ if (Enabled("deckapi"))
     if (cardApiResource is not null) deckApi.WithReferenceRelationship(cardApiResource);
 
     deckApiPg.WithParentRelationship(deckApi.Resource);
+    deckApiResource = deckApi.Resource;
 
     // Alice as a DeckApi admin (GET /api/admin/*), keyed on her fixed Keycloak id — same
     // idempotent UPSERT as the decks seed. DeckApi migrates before it starts listening,
@@ -586,6 +592,7 @@ if (Enabled("ownership"))
 
     // Start after Keycloak (server-side OIDC) when it's enabled.
     if (authApp is not null) ownership.WaitFor(authApp);
+    ownershipResource = ownership.Resource;
 
     // Group the Postgres server (and its hidden DB) + the Redis cache under the app
     // in the dashboard's Resources tree (and render the edges in the graph) — see decks.
@@ -916,13 +923,77 @@ if (Enabled("uniques-ui"))
 }
 
 // ===========================================================================
+// bga — altered-bga-api (local). The gateway Board Game Arena calls (/api/bga/*,
+// /games/register, /api/games…). Own Postgres; schema applied by the repo's EF
+// `migrations` image (a one-shot container) before the app starts.
+// Interactions:
+//   - DeckApi: the BGA deck endpoints are served from it (format inclusion: standard ⊃
+//     frontier ⊃ nuc, …), reading any deck by id with DeckApi's dev Bga key.
+//   - Upstream: everything the gateway does not handle is forwarded to DeckApi (or the
+//     local PHP decks-api / prod when DeckApi is off), like in prod.
+//   - uniques-search-api: card details for BGA (names, typeline, unique effect ids): the
+//     local one when it runs, else Bga:UniquesSearchUrl (default: prod, public).
+//   - AlteredOwnership: alt-art / token art (deck choices pinned, ownership checked).
+//   - altered-draft (host): SEALED decklists.
+// Test it with a player's token, e.g.
+//   curl -H "Authorization: Bearer <alice token>" "http://localhost:8007/api/bga/decks?eventFormat=STANDARD"
+// ===========================================================================
+if (Enabled("bga"))
+{
+    var bgaRepo = Repo("altered-bga-api");
+
+    var bgaPgPassword = builder.AddParameter("altered-bga-db-password", "altereddev", secret: true)
+        .WithInitialState(Hidden("Parameter"));
+    var bgaPg = builder.AddPostgres("altered-bga-pg", password: bgaPgPassword)
+        .WithImageTag(PostgresImageTag)
+        .WithDataVolume("altered-bga-pg-data");
+    var bgaDb = bgaPg.AddDatabase("altered-bga-db", "bgadb")
+        .WithInitialState(Hidden("Database"));
+    const string bgaConnection = "Host=altered-bga-pg;Port=5432;Database=bgadb;Username=postgres;Password=altereddev";
+
+    var bgaMigrations = builder.AddDockerfile("altered-bga-migrations", bgaRepo, "build/Dockerfile", stage: "migrations")
+        .WithArgs("--connection", bgaConnection)
+        .WaitFor(bgaDb);
+
+    var bga = builder.AddDockerfile("altered-bga-api", bgaRepo, "build/Dockerfile", stage: "app")
+        // Host port 8007: 8001-8006 are decks, collection, ownership, uniques-ui, uniques, deckapi.
+        .WithHttpEndpoint(port: 8007, targetPort: 8080, name: "http")
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
+        .WithEnvironment("ConnectionStrings__bgadb", bgaConnection)
+        .WithEnvironment("Upstream__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080"
+            : Enabled("decks") ? "http://altered-decks-api:80" : "https://decks.alteredcore.org")
+        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
+        // DeckApi's ApiKeys:Bga (see the deckapi resource).
+        .WithEnvironment("DeckApi__ApiKey", "dev-bga-key")
+        .WithEnvironment("UniquesSearch__BaseUrl", Enabled("uniques") ? "http://altered-uniques-api:8080"
+            : builder.Configuration["Bga:UniquesSearchUrl"] ?? "https://search.altered.re")
+        .WithEnvironment("Ownership__BaseUrl", Enabled("ownership") ? "http://altered-ownership:8080" : "")
+        .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
+        .WithEnvironment("ApiKeys__EndGame", "dev-endgame-key")
+        .WithEnvironment("ApiKeys__Ownership", "dev-ownership-key")
+        .WithEnvironment("ApiKeys__GameSync", "dev-gamesync-key")
+        .WaitFor(bgaDb)
+        .WaitForCompletion(bgaMigrations)
+        .WithHttpHealthCheck("/healthz")
+        .WithUrl("http://localhost:8007/healthz", "health");
+
+    // Runtime edges only: bga-api calls them per request.
+    if (deckApiResource is not null) bga.WithReferenceRelationship(deckApiResource);
+    if (decksApp is not null) bga.WithReferenceRelationship(decksApp.Resource);
+    if (ownershipResource is not null) bga.WithReferenceRelationship(ownershipResource);
+    if (uniquesApiResource is not null) bga.WithReferenceRelationship(uniquesApiResource);
+    bgaPg.WithParentRelationship(bga.Resource);
+    bgaMigrations.WithParentRelationship(bga.Resource);
+}
+
+// ===========================================================================
 // dbgate — one web DB client for ALL project databases (replaces the per-service
 // phpMyAdmin). It reaches each DB container over the Aspire network by its
 // resource-name alias (internal ports), so no host ports need publishing on the
 // DBs themselves. Connections are pre-seeded read-only via env vars; only the
 // enabled services' DBs are added. Dev credentials match each DB resource.
 // ===========================================================================
-if (Enabled("decks") || Enabled("deckapi") || Enabled("cardapi") || Enabled("collection") || Enabled("ownership") || Enabled("website"))
+if (Enabled("decks") || Enabled("deckapi") || Enabled("cardapi") || Enabled("collection") || Enabled("ownership") || Enabled("website") || Enabled("bga"))
 {
     var dbgateConnections = new List<string>();
     var dbgate = builder.AddContainer("altered-dbgate", "dbgate/dbgate")
@@ -963,6 +1034,18 @@ if (Enabled("decks") || Enabled("deckapi") || Enabled("cardapi") || Enabled("col
             .WithEnvironment("PASSWORD_cardapi", "altereddev")
             .WithEnvironment("DATABASE_cardapi", "cardapi")
             .WithEnvironment("ENGINE_cardapi", "postgres@dbgate-plugin-postgres");
+    }
+
+    if (Enabled("bga"))
+    {
+        dbgateConnections.Add("bga");
+        dbgate.WithEnvironment("LABEL_bga", "bga-api (postgres)")
+            .WithEnvironment("SERVER_bga", "altered-bga-pg")
+            .WithEnvironment("PORT_bga", "5432")
+            .WithEnvironment("USER_bga", "postgres")
+            .WithEnvironment("PASSWORD_bga", "altereddev")
+            .WithEnvironment("DATABASE_bga", "bgadb")
+            .WithEnvironment("ENGINE_bga", "postgres@dbgate-plugin-postgres");
     }
 
     if (Enabled("collection"))
