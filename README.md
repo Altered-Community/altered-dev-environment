@@ -40,6 +40,7 @@ is also printed in the console).
 | `altered-auth`      | http://auth.altered.local.gd:18080    | local  | Keycloak, realm `players`, admin `admin`/`admin` |
 | `altered-decks-api` | http://decks.altered.local.gd:8001 (or http://localhost:8001) | local | Symfony/FrankenPHP + Postgres; admin at `/admin/login` |
 | `altered-deckapi` | http://deckapi.altered.local.gd:8006 (or http://localhost:8006) | local | DeckApi (C#/.NET 10) + Postgres: the decks API altered-draft uses in prod; synced with the local `altered-decks-api` |
+| `altered-cardapi` | http://cardapi.altered.local.gd:8008 (or http://localhost:8008) | local | CardApi (C#/.NET 11) + Postgres: card referential, formats and ban lists, Frontier pools, Deckfmt, search index builds. Seeded from the latest CardsData release; no GitHub, no object storage |
 | `altered-collection-api` | http://collection.altered.local.gd:8002 (or http://localhost:8002) | local | Symfony/API Platform/FrankenPHP + Postgres; docs at `/api/docs` |
 | `altered-website`   | http://website.altered.local.gd:18181 (or http://localhost:18181) | local | Plain PHP/Apache + MariaDB; Keycloak SSO via the `main-site` client |
 | `altered-uniques-api` | http://uniques.altered.local.gd:8005 (or http://localhost:8005) | local | Rust in-memory search over **Unique** cards (`/api/v2/*`); no DB/auth. Standalone — NOT the prod cards API |
@@ -101,6 +102,35 @@ migrations on startup and accepts plain-HTTP Keycloak metadata. Its Postgres kee
 - **Sealed pools**: altered-draft on the host, same `AlteredDraftUrl` as decks-api.
 - **Admin**: alice is upserted as a DeckApi admin (`GET /api/admin/*`) on every start.
 - **Keys**: maintenance endpoints take `X-Api-Key: dev-maintenance-key`, altered-bga-api's read-any-deck key is `dev-bga-key`.
+
+### cardapi (CardApi)
+
+`altered-cardapi` is [Altered-Re-Union/CardApi](https://github.com/Altered-Re-Union/CardApi), the referential of
+every card and of what decks are checked against. Built from the repo's `build/Dockerfile` (`app` stage, compiled:
+restart the resource to rebuild; the first build also compiles uniques-search-api's `cli-indexer`). In prod it
+pushes its releases to the CardsData repo and publishes to an object storage bucket; here both are local directories:
+
+- **Seed**: `altered-cardapi-seed` (same image, one shot) runs `import-cardsdata --release --if-empty`: on an empty
+  DB it clones the **latest CardsData release** (public repo, highest `vN` tag, ~1.5 minute with the import), loads
+  cards, formats and pools, records the release (the next local one is `v{N+1}`) and copies it into the
+  `altered-cardapi-cardsdata` volume. CardApi starts once it is done; on later starts the seed exits at once.
+  `"CardApi": { "SeedTag": "v3" }` pins a release. To start over, remove the `altered-cardapi-pg-data` and
+  `altered-cardapi-cardsdata` volumes.
+- **Releases** (`POST /api/admin/releases`): written to the `altered-cardapi-cardsdata` volume (latest release only),
+  never pushed.
+- **Public bucket**: the git-ignored host directory `.data/cardapi/public`, served by CardApi at
+  `http://altered-cardapi:8080/storage/public/` (formats `manifest.json` and pools, `deck-formats.json`, `deckfmt/`,
+  `search/full_index.tar.zst`). Its consumers keep their prod code paths:
+  - DeckApi reads `deck-formats.json` (`Formats:ConfigUrl`) and `manifest.json` (`Formats:ManifestUrl`) from it, and
+    CardApi calls DeckApi's reload / season endpoints (`dev-maintenance-key`). The seed publishes the release's rules
+    and pools; DeckApi, which does not wait for CardApi, picks them up within 30 s (`Formats:ConfigRefreshSeconds`).
+  - The uniques API loads the index CardApi built (`POST /api/admin/search-index`) and the pools it published, when
+    there are some: the AppHost checks the directory **at start**, so restart the AppHost after the first index build
+    or pool publication. Before that: the prod index and the repo's formats, as before. `Uniques:IndexPath`,
+    `Uniques:IndexUrl` and `Uniques:FormatsDirectory` still win.
+- **Admin**: `X-Api-Key: dev-admin-key`, plus `X-Actor: <name>` on writes.
+- **Checkout**: `"RepoPaths": { "CardApi": "C:/…/CardApi" }` in `appsettings.Local.json` when it is not in
+  `ReposDirectory` (works for any repo).
 
 ### website
 

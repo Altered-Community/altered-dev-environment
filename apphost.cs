@@ -45,6 +45,7 @@ var repoUrls = new Dictionary<string, string>
     ["AlteredAuth"] = "https://github.com/Altered-Re-Union/AlteredAuth.git",
     ["altered-core-decks-api"] = "https://github.com/Altered-Community/altered-core-decks-api.git",
     ["DeckApi"] = "https://github.com/Altered-Re-Union/DeckApi.git",
+    ["CardApi"] = "https://github.com/Altered-Re-Union/CardApi.git",
     ["altered-core-cards-api"] = "https://github.com/Altered-Community/altered-core-cards-api.git",
     ["altered-core-collection-api"] = "https://github.com/Altered-Community/altered-core-collection-api.git",
     ["AlteredOwnership"] = "https://github.com/Altered-Re-Union/AlteredOwnership.git",
@@ -68,6 +69,12 @@ IResource? websiteDbResource = null;
 // The uniques API resource, captured so the demo-ui can declare a graph relationship to
 // it (browser-side runtime dependency — edge only, no startup gating).
 IResource? uniquesApiResource = null;
+
+// CardApi's local "public bucket": a host directory CardApi writes (formats manifest, pools, deck-formats.json,
+// Deckfmt, search index) and serves at /storage/public/. Null when the cardapi service is off.
+string? cardApiPublicDir = null;
+IResource? cardApiResource = null;
+const string CardApiStorageUrl = "http://altered-cardapi:8080/storage/public";
 
 // Postgres major version of every project DB. Aspire 17 defaults to postgres 18, which refuses the data
 // volumes created by earlier versions of this AppHost (postgres 17): keep 17 until the volumes are migrated
@@ -274,6 +281,86 @@ if (Enabled("decks"))
 }
 
 // ===========================================================================
+// cardapi — CardApi (local). C# (.NET 11) referential of every card (sets, families,
+// prints, uniques, effect texts, lore), formats and ban lists, Frontier pools, Deckfmt
+// tables, search index builds. Own Postgres. Built from the repo's build/Dockerfile `app`
+// stage (compiled, no source bind mount: restart the resource to rebuild). Nothing goes
+// to GitHub or to object storage:
+//   - Seed: `altered-cardapi-seed`, a one-shot run of the same image, fills an empty DB
+//     from the latest CardsData release (public repo, highest vN tag; CardApi:SeedTag
+//     pins one), copies that release into the cardsdata volume and, into an empty public
+//     directory, the published pools, manifest and deck-formats.json. On later starts the
+//     DB holds cards and it exits at once. To start over: remove the
+//     altered-cardapi-pg-data and altered-cardapi-cardsdata volumes.
+//   - Releases: written to the `altered-cardapi-cardsdata` volume (CardsData:Directory,
+//     the latest release only), never pushed.
+//   - Public bucket: the host directory .data/cardapi/public (CardApi's
+//     Storage:Buckets:public:Directory), served at http://altered-cardapi:8080/storage/public.
+//     DeckApi reads deck-formats.json and the manifest from there; the uniques API loads
+//     the index and the formats from the same directory, when CardApi published them
+//     (checked at AppHost start: restart the AppHost after the first publication).
+//   - Admin endpoints: X-Api-Key: dev-admin-key (+ X-Actor).
+// The checkout may live outside ReposDirectory: RepoPaths:CardApi in appsettings.Local.json.
+// ===========================================================================
+if (Enabled("cardapi"))
+{
+    var cardApiRepo = Repo("CardApi");
+    cardApiPublicDir = Path.Combine(appHostDir, ".data", "cardapi", "public");
+    Directory.CreateDirectory(cardApiPublicDir);
+
+    var cardApiPgPassword = builder.AddParameter("altered-cardapi-db-password", "altereddev", secret: true)
+        .WithInitialState(Hidden("Parameter"));
+    var cardApiPg = builder.AddPostgres("altered-cardapi-pg", password: cardApiPgPassword)
+        .WithImageTag(PostgresImageTag)
+        .WithDataVolume("altered-cardapi-pg-data");
+    var cardApiDb = cardApiPg.AddDatabase("altered-cardapi-db", "cardapi")
+        .WithInitialState(Hidden("Database"));
+    const string cardApiConnection = "Host=altered-cardapi-pg;Port=5432;Database=cardapi;Username=postgres;Password=altereddev";
+
+    // Same image as the app (cached layers: the second build is immediate); clones CardsData itself (public repo).
+    var seedArgs = new List<string> { "import-cardsdata", "--release" };
+    if (builder.Configuration["CardApi:SeedTag"] is { Length: > 0 } seedTag) seedArgs.Add(seedTag);
+    seedArgs.Add("--if-empty");
+    var cardApiSeed = builder.AddDockerfile("altered-cardapi-seed", cardApiRepo, "build/Dockerfile", stage: "app")
+        .WithArgs([.. seedArgs])
+        .WithEnvironment("ConnectionStrings__cards", cardApiConnection)
+        .WithEnvironment("CardsData__Directory", "/data/cardsdata")
+        .WithVolume("altered-cardapi-cardsdata", "/data/cardsdata")
+        // An empty public directory receives the release's published pools, manifest and deck-formats.json.
+        .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
+        .WithBindMount(cardApiPublicDir, "/data/public")
+        .WaitFor(cardApiDb);
+
+    var cardApi = builder.AddDockerfile("altered-cardapi", cardApiRepo, "build/Dockerfile", stage: "app")
+        // Host port 8008: 8001-8007 are decks, collection, ownership, uniques-ui, uniques, deckapi, bga.
+        .WithHttpEndpoint(port: 8008, targetPort: 8080, name: "http")
+        .WithEnvironment("ConnectionStrings__cards", cardApiConnection)
+        .WithEnvironment("Database__MigrateOnStartup", "true")
+        .WithEnvironment("ApiKeys__Admin", "dev-admin-key")
+        .WithEnvironment("CardsData__Directory", "/data/cardsdata")
+        .WithVolume("altered-cardapi-cardsdata", "/data/cardsdata")
+        .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
+        .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiStorageUrl)
+        .WithBindMount(cardApiPublicDir, "/data/public")
+        // Notified after a formats publication / season switch, and probed for a published pool.
+        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
+        .WithEnvironment("DeckApi__MaintenanceKey", "dev-maintenance-key")
+        .WithEnvironment("SearchApi__BaseUrl", Enabled("uniques") ? "http://altered-uniques-api:8080" : "")
+        .WaitForCompletion(cardApiSeed)
+        .WithHttpHealthCheck("/healthz")
+        .WithUrl("http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
+        .WithUrl("http://cardapi.altered.local.gd:8008/api/formats", "formats");
+
+    cardApiPg.WithParentRelationship(cardApi.Resource);
+    cardApiSeed.WithParentRelationship(cardApi.Resource);
+    cardApiResource = cardApi.Resource;
+
+    var publishedIndex = File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst"));
+    var publishedFormats = File.Exists(Path.Combine(cardApiPublicDir, "manifest.json"));
+    Console.WriteLine($"[altered] cardapi: public directory {cardApiPublicDir} (index: {(publishedIndex ? "published" : "none yet")}, formats manifest: {(publishedFormats ? "published" : "none yet")}).");
+}
+
+// ===========================================================================
 // deckapi — DeckApi (local). C# (.NET 10) replacement of the PHP decks-api, the decks
 // API altered-draft uses in prod. Own Postgres. Built from the repo's build/Dockerfile
 // `app` stage (compiled, no source bind mount: restart the resource to rebuild), run in
@@ -323,6 +410,13 @@ if (Enabled("deckapi"))
         .WithEnvironment("GameApi__BaseUrl", "")
         .WithEnvironment("ApiKeys__Maintenance", "dev-maintenance-key")
         .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
+        // Format rules and the formats manifest published by the local CardApi (embedded rules until
+        // CardApi publishes deck-formats.json; it calls the reload endpoint when it does).
+        .WithEnvironment("Formats__ConfigUrl", Enabled("cardapi") ? $"{CardApiStorageUrl}/deck-formats.json" : "")
+        .WithEnvironment("Formats__ManifestUrl", Enabled("cardapi") ? $"{CardApiStorageUrl}/manifest.json" : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/manifest.json")
+        // DeckApi does not wait for CardApi (its first seed takes minutes): it reads the rules again every 30 s
+        // (prod: 5 min), so it switches from its embedded rules shortly after the seed.
+        .WithEnvironment("Formats__ConfigRefreshSeconds", Enabled("cardapi") ? "30" : "300")
         .WithReference(deckApiDb)
         .WaitFor(deckApiDb)
         .WithHttpHealthCheck("/healthz")
@@ -332,6 +426,7 @@ if (Enabled("deckapi"))
     // the legacy sync is best-effort (pending writes are retried on the next listing).
     if (authApp is not null) deckApi.WaitFor(authApp);
     if (decksApp is not null) deckApi.WithReferenceRelationship(decksApp.Resource);
+    if (cardApiResource is not null) deckApi.WithReferenceRelationship(cardApiResource);
 
     deckApiPg.WithParentRelationship(deckApi.Resource);
 
@@ -691,8 +786,10 @@ if (Enabled("uniques"))
     //      relative to the uniques-search-api checkout. Bind-mounted read-only at /index
     //      and loaded from disk (index.source = "disk"). For an archive we mount its
     //      PARENT dir, so the loader's "nonunique/ next to the archive" fallback still works.
-    //   2. Uniques:IndexUrl — any public archive URL (index.source = "http").
-    //   3. Default: the SAME archive prod serves (uniques + nonunique/, ~77 MB), fetched
+    //   2. The index the local CardApi built (search/full_index.tar.zst in its public
+    //      directory), when there is one. Loaded from disk: no wait on CardApi at boot.
+    //   3. Uniques:IndexUrl — any public archive URL (index.source = "http").
+    //   4. Default: the SAME archive prod serves (uniques + nonunique/, ~77 MB), fetched
     //      by the binary itself over plain HTTPS at every start — so the local search runs
     //      on the current prod data, with no cached copy to go stale.
     var usingLocalIndex = false;
@@ -721,6 +818,15 @@ if (Enabled("uniques"))
             Console.WriteLine($"[altered] uniques: Uniques:IndexPath '{hostIndexPath}' not found; falling back to {uniquesIndexUrl}.");
         }
     }
+    if (!usingLocalIndex && cardApiPublicDir is not null
+        && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")))
+    {
+        uniquesApi.WithBindMount(Path.Combine(cardApiPublicDir, "search"), "/cardapi-search", isReadOnly: true)
+            .WithEnvironment("INDEX__SOURCE", "disk")
+            .WithEnvironment("INDEX__PATH", "/cardapi-search/full_index.tar.zst");
+        Console.WriteLine("[altered] uniques: using the index built by the local CardApi");
+        usingLocalIndex = true;
+    }
     if (!usingLocalIndex)
     {
         uniquesApi.WithEnvironment("INDEX__SOURCE", "http")
@@ -743,6 +849,12 @@ if (Enabled("uniques"))
         {
             Console.WriteLine($"[altered] uniques: Uniques:FormatsDirectory '{privateFormatsDir}' has no manifest.json; using the repo's formats/.");
         }
+    }
+    // Otherwise the pools the local CardApi published (its manifest.json + pool files), hot-reloaded like prod's.
+    else if (cardApiPublicDir is not null && File.Exists(Path.Combine(cardApiPublicDir, "manifest.json")))
+    {
+        uniquesApi.WithBindMount(cardApiPublicDir, "/app/formats", isReadOnly: true);
+        Console.WriteLine("[altered] uniques: using the formats published by the local CardApi");
     }
 
     uniquesApiResource = uniquesApi.Resource;
@@ -810,7 +922,7 @@ if (Enabled("uniques-ui"))
 // DBs themselves. Connections are pre-seeded read-only via env vars; only the
 // enabled services' DBs are added. Dev credentials match each DB resource.
 // ===========================================================================
-if (Enabled("decks") || Enabled("deckapi") || Enabled("collection") || Enabled("ownership") || Enabled("website"))
+if (Enabled("decks") || Enabled("deckapi") || Enabled("cardapi") || Enabled("collection") || Enabled("ownership") || Enabled("website"))
 {
     var dbgateConnections = new List<string>();
     var dbgate = builder.AddContainer("altered-dbgate", "dbgate/dbgate")
@@ -839,6 +951,18 @@ if (Enabled("decks") || Enabled("deckapi") || Enabled("collection") || Enabled("
             .WithEnvironment("PASSWORD_deckapi", "altereddev")
             .WithEnvironment("DATABASE_deckapi", "deckapi")
             .WithEnvironment("ENGINE_deckapi", "postgres@dbgate-plugin-postgres");
+    }
+
+    if (Enabled("cardapi"))
+    {
+        dbgateConnections.Add("cardapi");
+        dbgate.WithEnvironment("LABEL_cardapi", "cardapi (postgres)")
+            .WithEnvironment("SERVER_cardapi", "altered-cardapi-pg")
+            .WithEnvironment("PORT_cardapi", "5432")
+            .WithEnvironment("USER_cardapi", "postgres")
+            .WithEnvironment("PASSWORD_cardapi", "altereddev")
+            .WithEnvironment("DATABASE_cardapi", "cardapi")
+            .WithEnvironment("ENGINE_cardapi", "postgres@dbgate-plugin-postgres");
     }
 
     if (Enabled("collection"))
@@ -939,11 +1063,18 @@ static void PruneStaleVolumes(string prefix, string keep)
 static CustomResourceSnapshot Hidden(string resourceType) =>
     new() { ResourceType = resourceType, Properties = [], IsHidden = true };
 
-// Resolve a repo path, cloning it from GitHub if the local checkout is missing.
+// Resolve a repo path (RepoPaths:<name> first), cloning it from GitHub if the local checkout is missing.
 // Clones are FULL (all branches, full history) so the checkout is a normal working
 // repo you can switch branches in, pull, and open PRs from.
 string Repo(string name)
 {
+    // A checkout outside ReposDirectory: RepoPaths:<name> in appsettings.Local.json.
+    if (builder.Configuration[$"RepoPaths:{name}"] is { Length: > 0 } custom)
+    {
+        if (!Directory.Exists(custom)) throw new InvalidOperationException($"RepoPaths:{name} '{custom}' does not exist.");
+        return custom;
+    }
+
     var path = Path.Combine(reposDir, name);
     if (Directory.Exists(path))
     {

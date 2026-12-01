@@ -15,3 +15,6 @@ obj/
 *confidential*
 altered-private/
 private-formats/
+
+# Local service data written by the AppHost's containers (CardApi's public directory)
+.data/

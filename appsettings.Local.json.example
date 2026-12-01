@@ -13,6 +13,15 @@
     "IndexUrl": "https://altered-search-artefacts-prod.s3.fr-par.scw.cloud/full_index.tar.zst"
   },
 
+  "//RepoPaths": "Optional. Checkouts that are not in ReposDirectory, by repo name.",
+  "RepoPaths": {
+    "CardApi": ""
+  },
+  "//CardApi": "Optional. SeedTag: the CardsData release (vN) an empty CardApi database is seeded from; default: the latest.",
+  "CardApi": {
+    "SeedTag": ""
+  },
+
   "//Services": "Toggle which services the AppHost mounts. Same shape as appsettings.json.",
   "Services": {
     "auth": { "Enabled": true },
