@@ -1,8 +1,7 @@
 {
   "//": "Copy to appsettings.Local.json (gitignored) and adjust. Plays the role of a non-committed .env.",
 
-  "//ReposDirectory": "Absolute path where the Altered repos live / will be cloned. Defaults to the parent folder of this repo (siblings).",
-  "ReposDirectory": "C:\\Users\\Reverb\\Documents\\repos",
+  "//ReposDirectory": "Optional. Absolute path where the Altered repos live / will be cloned. Defaults to the parent folder of this repo (siblings).",
 
   "//AlteredDraftUrl": "Where decks-api reaches altered-draft (sealed-deck pool validation). Defaults to http://host.docker.internal:8080, i.e. altered-draft's `make dev` on the host.",
   "AlteredDraftUrl": "http://host.docker.internal:8080",
