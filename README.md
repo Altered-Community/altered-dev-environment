@@ -173,6 +173,10 @@ website checkout's own copy. That one file is where the wiring lives:
   decks-api, so decks created there still show up. `DECKS_API_MAINTENANCE_KEY` is
   DeckApi's dev maintenance key, so the admin *Uniques format* page notifies it of the
   Frontier season. cards/cdn stay on **prod** (not wired locally yet).
+- **CardApi** — `CARDAPI_URL` (`http://altered-cardapi:8080`) and `CARDAPI_ADMIN_KEY`
+  (`dev-admin-key`) wire the admin *Referential* pages (`cardref-banlists`,
+  `cardref-formats`, `cardref-cards`, `cardref-lore`, `cardref-releases`) and
+  `uniquesFrontierFormat()` to the local `altered-cardapi` service.
 - **admins** — like decks, the AppHost runs (in-process, once the DB is ready — no
   separate dashboard resource) an idempotent UPSERT that makes **alice** a website
   admin, keyed on her fixed Keycloak `sub`. Admin access is group-based, so she's
@@ -370,6 +374,29 @@ client app locally and let it drive the login.
 
 `decks-api` also supports `DEV_AUTH_ENABLED=true`: a token with `iss: "dev"` signed
 (HS256) with `APP_SECRET` is accepted, bypassing Keycloak — handy for quick tests.
+
+## Test data seeding
+
+Once the Aspire stack is running, populate rich test data across all services
+(calendar events, website CMS & plugins, decks, physical collection, digital
+ownership + boosters) without deleting existing data:
+
+```pwsh
+./seed.ps1      # Windows / PowerShell
+./seed.sh       # bash
+```
+
+Requires **Node.js 20+** (zero npm dependencies). Useful options:
+
+- `--only=events,website,decks,collection,ownership` — seed only specific modules.
+- `--dry-run` — preview what would be inserted without mutating databases or files.
+
+The script is **idempotent**: re-running it skips already-seeded records and
+refreshes dynamic date windows (Frontier seasons, upcoming BGA tournaments, Deck
+Contest Vote window). Note that it updates the tracked file
+`alteredcore-website/features/events/data/bga-tournaments.json` in your local
+working tree and copies brand logos into the git-ignored
+`alteredcore-website/uploads/p_reunion-events/brands/` directory.
 
 ## Adding / removing a service
 

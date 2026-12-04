@@ -60,7 +60,7 @@ define('TINYMCE_API_KEY', '');
 define('GITHUB_APP_ID',              '');
 define('GITHUB_APP_INSTALLATION_ID', '');
 define('GITHUB_APP_PRIVATE_KEY', '');
-define('GITHUB_REPO', 'owner/community-feedback');
+define('GITHUB_REPO', 'Altered-Community/community-feedback');
 
 // ─── External APIs ────────────────────────────────────────────────────────────
 // decks (DeckApi) + collection → LOCAL apis, reached over the Aspire network by resource
@@ -93,6 +93,11 @@ define('OWNERSHIP_API_URL', 'http://altered-ownership:8080');
 define('OWNERSHIP_WEB_URL', 'http://ownership.altered.local.gd:8003');
 define('COLLECTION_API_URL', 'http://altered-collection-api:80');
 define('COLLECTION_USE_API', true);
+
+// CardApi (local card referential): Admin > Referential · Ban lists / Formats / Cards / Lore / Releases.
+// Assumes the "cardapi" service is enabled (container port 8080, dev admin key set by apphost.cs).
+define('CARDAPI_URL',       'http://altered-cardapi:8080');
+define('CARDAPI_ADMIN_KEY', 'dev-admin-key');
 
 // ─── Deployment ───────────────────────────────────────────────────────────────
 define('BASE_URL', '');
