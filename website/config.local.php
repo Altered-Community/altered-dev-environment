@@ -69,13 +69,13 @@ define('GITHUB_REPO', 'Altered-Community/community-feedback');
 // DB starts empty, so collection pages show no data until some is added.
 // cards/cdn stay on prod (cards reads the same prod API decks-api itself uses).
 define('CARDS_API_URL',     'https://cards.alteredcore.org');
-// Uniques search API (rust-cards-api / uniques-search-api). Browser-direct fetch,
-// like CARDS_API_URL (not server-proxied) — the Aspire endpoint published at :8005.
-// Requires the "uniques" service enabled. Without this define, card-search.js hides
-// the All Uniques/Frontier format toggle and falls back to the CARDS_API_URL search.
-// Defined once only: PHP 8 warns on a redefined constant, and on screen that warning
-// is sent before the headers, which breaks every session_*() call of the page.
-define('UNIQUES_API_URL',   'http://localhost:8005');
+// Uniques search API (uniques-search-api):
+//   UNIQUES_API_URL:        server-side container alias used by PHP batch hydration (POST /api/v2/search).
+//   UNIQUES_API_PUBLIC_URL: browser-direct URL emitted into SPA bootstrap (published at :8005, permissive CORS).
+// Requires the "uniques" service enabled. Defined once only: PHP 8 warns on a redefined
+// constant, and on screen that warning is sent before the headers, breaking session_*() calls.
+define('UNIQUES_API_URL',        'http://altered-uniques-api:8080');
+define('UNIQUES_API_PUBLIC_URL', 'http://localhost:8005');
 // Decks: DeckApi (the decks API prod uses), container port 8080. It syncs with the local PHP
 // decks-api (altered-decks-api:80), so the decks created there still show up. Assumes the
 // "deckapi" service is enabled.
@@ -94,10 +94,25 @@ define('OWNERSHIP_WEB_URL', 'http://ownership.altered.local.gd:8003');
 define('COLLECTION_API_URL', 'http://altered-collection-api:80');
 define('COLLECTION_USE_API', true);
 
-// CardApi (local card referential): Admin > Referential · Ban lists / Formats / Cards / Lore / Releases.
-// Assumes the "cardapi" service is enabled (container port 8080, dev admin key set by apphost.cs).
-define('CARDAPI_URL',       'http://altered-cardapi:8080');
-define('CARDAPI_ADMIN_KEY', 'dev-admin-key');
+// CardApi (local card referential): Admin > Referential · Ban lists / Formats / Cards / Lore /
+// Rulings / Releases / Search index. Assumes the "cardapi" service is enabled (container port 8080,
+// dev admin key set by apphost.cs).
+//   CARDAPI_URL:        server-side container alias (never resolvable from the host browser).
+//   CARDAPI_PUBLIC_URL: browser-facing base emitted into SPA bootstrap (`spaPublicServiceUrl('CARDAPI')`).
+//                       Kept on prod because apphost.cs configures no CORS on altered-cardapi:8008
+//                       (matching CARDS_API_URL / CDN_URL); override to 'http://localhost:8008' if
+//                       testing browser reads against a local CardApi that sends CORS headers.
+define('CARDAPI_URL',        'http://altered-cardapi:8080');
+define('CARDAPI_PUBLIC_URL', 'https://cardapi.altered.re');
+define('CARDAPI_ADMIN_KEY',  'dev-admin-key');
+// Optional: point Admin > Uniques format at CardApi's local manifest (mirrors DeckApi in apphost.cs)
+// once altered-cardapi has published .data/cardapi/public/manifest.json. Left commented so the prod
+// S3 fallback remains functional before the first publication (and with cardapi-mock).
+// define('FORMATS_MANIFEST_URL', 'http://altered-cardapi:8080/storage/public/manifest.json');
+
+// ─── Logging ──────────────────────────────────────────────────────────────────
+// Send PHP error_log() output to container stderr so it appears in Aspire / `docker logs`.
+define('ERROR_LOG_TARGET', 'php://stderr');
 
 // ─── Deployment ───────────────────────────────────────────────────────────────
 define('BASE_URL', '');

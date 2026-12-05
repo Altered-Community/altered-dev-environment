@@ -4,16 +4,19 @@
  *
  * Populates test data across all 5 modules without deleting existing rows:
  *   - events     : Frontier seasons, event brands + logos, upcoming BGA tournaments JSON
- *   - website    : MariaDB CMS/plugin tables (announcements, projects, builders, RSS,
+ *   - website    : MariaDB CMS/feature tables (announcements, projects, builders, RSS,
  *                  newsletter, news draft/pinned, deck-contest votes, hidden creatures, favorites)
  *   - decks      : Legal/draft/private/invalid decks across all formats & factions + upvotes/views
+ *                  (synced into DeckApi via `import-legacy` when altered-deckapi is running)
  *   - collection : Physical collection & playsets for alice & bob via collection-api batch
  *   - ownership  : Event-sourced boosters, opened uniques, alt-arts, preferences & Cards backfill
  *
  * Usage:
  *   node seed/seed-test-data.mjs
  *   node seed/seed-test-data.mjs --only=events,decks
+ *   node seed/seed-test-data.mjs --only events,decks
  *   node seed/seed-test-data.mjs --dry-run
+ *   node seed/seed-test-data.mjs --help
  */
 
 import { spawnSync } from 'node:child_process';
@@ -41,36 +44,89 @@ const TEST_USERS = {
   },
 };
 
-const DECKS_API_URL = process.env.DECKS_API_URL || 'http://localhost:8001';
-const COLLECTION_API_URL = process.env.COLLECTION_API_URL || 'http://localhost:8002';
-const CARDS_PROD_URL = process.env.ALTERED_CORE_URL || 'https://cards.alteredcore.org';
+const MIN_NODE_MAJOR = 20;
+const HTTP_TIMEOUT_MS = 15_000;
+const stripTrailingSlashes = (url) => String(url).replace(/\/+$/, '');
+
+const DECKS_API_URL = stripTrailingSlashes(process.env.DECKS_API_URL || 'http://localhost:8001');
+const COLLECTION_API_URL = stripTrailingSlashes(
+  process.env.COLLECTION_API_URL || 'http://localhost:8002',
+);
+const CARDS_PROD_URL = stripTrailingSlashes(
+  process.env.ALTERED_CORE_URL || 'https://cards.alteredcore.org',
+);
+const WEBSITE_DB_PASSWORD = process.env.WEBSITE_DB_PASSWORD ?? 'root';
+const PG_PASSWORD = process.env.PG_PASSWORD ?? 'altereddev';
 
 // ---------------------------------------------------------------------------
 // CLI & Environment Helpers
 // ---------------------------------------------------------------------------
 
+function assertSupportedNodeVersion() {
+  const major = Number(process.versions.node.split('.')[0]);
+  if (!Number.isFinite(major) || major < MIN_NODE_MAJOR) {
+    throw new Error(
+      `Node.js v${MIN_NODE_MAJOR}+ is required (detected v${process.versions.node}).`,
+    );
+  }
+}
+
+function printHelp() {
+  console.log(
+    [
+      `Usage: node seed/seed-test-data.mjs [--only=${ALL_MODULES.join(',')}] [--dry-run] [--help]`,
+      '',
+      'Options:',
+      `  --only=<list>, --only <list>  Comma-separated subset of: ${ALL_MODULES.join(', ')}`,
+      '  --dry-run                     Preview planned changes without mutating databases or files',
+      '  -h, --help                    Show this help text and exit',
+      '',
+      'Optional environment variables:',
+      '  DECKS_API_URL         Legacy PHP decks API base (default: http://localhost:8001)',
+      '  COLLECTION_API_URL    Collection API base (default: http://localhost:8002)',
+      '  ALTERED_CORE_URL      Cards catalog API base (default: https://cards.alteredcore.org)',
+      '  ALTERED_REPOS_DIR     Parent directory containing sibling repos',
+      '  WEBSITE_DB_PASSWORD   MariaDB root password (default: root)',
+      '  PG_PASSWORD           PostgreSQL postgres password (default: altereddev)',
+    ].join('\n'),
+  );
+}
+
+function parseModuleList(raw) {
+  const requested = raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (requested.length === 0) {
+    throw new Error(`--only requires at least one module. Valid: ${ALL_MODULES.join(', ')}`);
+  }
+  const invalid = requested.filter((m) => !ALL_MODULES.includes(m));
+  if (invalid.length > 0) {
+    throw new Error(
+      `Unknown module(s): ${invalid.join(', ')}. Valid: ${ALL_MODULES.join(', ')}`,
+    );
+  }
+  return requested;
+}
+
 function parseArgs(argv) {
   let only = [...ALL_MODULES];
   let dryRun = false;
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--dry-run') {
       dryRun = true;
     } else if (arg.startsWith('--only=')) {
-      const requested = arg
-        .slice('--only='.length)
-        .split(',')
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      const invalid = requested.filter((m) => !ALL_MODULES.includes(m));
-      if (invalid.length > 0) {
-        throw new Error(`Unknown module(s): ${invalid.join(', ')}. Valid: ${ALL_MODULES.join(', ')}`);
+      only = parseModuleList(arg.slice('--only='.length));
+    } else if (arg === '--only') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`--only requires a module list. Valid: ${ALL_MODULES.join(', ')}`);
       }
-      only = requested;
+      only = parseModuleList(next);
     } else if (arg === '--help' || arg === '-h') {
-      console.log(
-        `Usage: node seed/seed-test-data.mjs [--only=${ALL_MODULES.join(',')}] [--dry-run]`,
-      );
+      printHelp();
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -79,20 +135,32 @@ function parseArgs(argv) {
   return { only: new Set(only), dryRun };
 }
 
-function resolveReposDir() {
+function readLocalAppSettings() {
   const localCfgPath = path.join(DEV_ENV_DIR, 'appsettings.Local.json');
-  if (fs.existsSync(localCfgPath)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
-      if (cfg.ReposDirectory) return path.resolve(DEV_ENV_DIR, cfg.ReposDirectory);
-    } catch {
-      // ignore malformed local config
-    }
+  if (!fs.existsSync(localCfgPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
+  } catch (err) {
+    console.warn(
+      `[warn] Could not parse appsettings.Local.json (${err.message}); falling back to env/default repo paths.`,
+    );
+    return null;
+  }
+}
+
+function resolveRepoPath(repoName) {
+  const cfg = readLocalAppSettings();
+  const custom = cfg?.RepoPaths?.[repoName];
+  if (typeof custom === 'string' && custom.trim() !== '') {
+    return path.resolve(DEV_ENV_DIR, custom.trim());
+  }
+  if (typeof cfg?.ReposDirectory === 'string' && cfg.ReposDirectory.trim() !== '') {
+    return path.join(path.resolve(DEV_ENV_DIR, cfg.ReposDirectory.trim()), repoName);
   }
   if (process.env.ALTERED_REPOS_DIR) {
-    return path.resolve(process.env.ALTERED_REPOS_DIR);
+    return path.join(path.resolve(process.env.ALTERED_REPOS_DIR), repoName);
   }
-  return path.resolve(DEV_ENV_DIR, '..');
+  return path.join(path.resolve(DEV_ENV_DIR, '..'), repoName);
 }
 
 function listRunningContainers() {
@@ -106,39 +174,41 @@ function listRunningContainers() {
     .filter(Boolean);
 }
 
-function findContainer(containers, prefix) {
-  return containers.find((name) => name.startsWith(prefix)) || null;
+function findContainer(containers, baseName, { excludePrefixes = [] } = {}) {
+  const matches = containers.filter((name) => {
+    if (name !== baseName && !name.startsWith(`${baseName}-`)) return false;
+    return !excludePrefixes.some((ex) => name === ex || name.startsWith(`${ex}-`));
+  });
+  if (matches.length > 1) {
+    console.warn(
+      `[warn] Multiple running containers match '${baseName}' (${matches.join(', ')}); using '${matches[0]}'.`,
+    );
+  }
+  return matches[0] || null;
 }
 
 // ---------------------------------------------------------------------------
-// Date Helpers (Europe/Paris)
+// Date Helpers (Europe/Paris, DST-safe calendar arithmetic)
 // ---------------------------------------------------------------------------
 
-function parisDateParts(date) {
+function parisYmdParts(date) {
   const fmt = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Europe/Paris',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
   });
   const map = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
   return {
-    ymd: `${map.year}-${map.month}-${map.day}`,
-    hm: `${map.hour === '24' ? '00' : map.hour}:${map.minute}`,
-    hms: `${map.hour === '24' ? '00' : map.hour}:${map.minute}:${map.second}`,
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
   };
 }
 
-function addDays(baseDate, days) {
-  return new Date(baseDate.getTime() + days * 86_400_000);
-}
-
 function formatParisYmd(baseDate, offsetDays) {
-  return parisDateParts(addDays(baseDate, offsetDays)).ymd;
+  const { year, month, day } = parisYmdParts(baseDate);
+  return new Date(Date.UTC(year, month - 1, day + offsetDays)).toISOString().slice(0, 10);
 }
 
 function formatParisDatetime(baseDate, offsetDays, timeHm = '20:00') {
@@ -151,7 +221,13 @@ function formatParisDatetime(baseDate, offsetDays, timeHm = '20:00') {
 
 function sqlStr(value) {
   if (value === null || value === undefined) return 'NULL';
-  return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+  return `'${String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "''")
+    .replace(/\0/g, '\\0')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\x1a/g, '\\Z')}'`;
 }
 
 function pgStr(value) {
@@ -159,28 +235,66 @@ function pgStr(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
+function npgsqlConnValue(value) {
+  const s = String(value);
+  return /[;'"\s]/.test(s) ? `'${s.replace(/'/g, "''")}'` : s;
+}
+
+function unescapeMariaDbField(raw) {
+  if (raw === undefined) return '';
+  if (raw === 'NULL' || raw === '\\N') return null;
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '\\' && i + 1 < raw.length) {
+      const next = raw[++i];
+      if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else if (next === '0') out += '\0';
+      else if (next === '\\') out += '\\';
+      else out += `\\${next}`;
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+
 function execMariaDb(container, sql) {
   const res = spawnSync(
     'docker',
-    ['exec', '-i', container, 'mariadb', '--batch', '--raw', '-u', 'root', '-proot', 'alteredcore'],
+    [
+      'exec',
+      '-i',
+      '-e',
+      `MYSQL_PWD=${WEBSITE_DB_PASSWORD}`,
+      container,
+      'mariadb',
+      '--default-character-set=utf8mb4',
+      '--batch',
+      '-u',
+      'root',
+      'alteredcore',
+    ],
     { input: sql, encoding: 'utf8' },
   );
   if (res.status !== 0) {
-    throw new Error(`MariaDB error:\n${res.stderr}\nSQL preview:\n${sql.slice(0, 500)}`);
+    const detail = res.stderr || res.error?.message || `exit code ${res.status}`;
+    throw new Error(`MariaDB error:\n${detail}\nSQL preview:\n${sql.slice(0, 500)}`);
   }
   return res.stdout;
 }
 
 function queryMariaDbRows(container, sql) {
-  const out = execMariaDb(container, sql).trim();
+  const out = execMariaDb(container, sql).replace(/(?:\r?\n)+$/, '');
   if (!out) return [];
   const lines = out.split(/\r?\n/);
-  const headers = lines[0].split('\t');
+  const headers = lines[0].split('\t').map(unescapeMariaDbField);
   return lines.slice(1).map((line) => {
     const cols = line.split('\t');
     const row = {};
     headers.forEach((h, i) => {
-      row[h] = cols[i] === 'NULL' ? null : cols[i];
+      row[h] = unescapeMariaDbField(cols[i]);
     });
     return row;
   });
@@ -189,11 +303,25 @@ function queryMariaDbRows(container, sql) {
 function execPostgres(container, dbName, sql) {
   const res = spawnSync(
     'docker',
-    ['exec', '-i', '-e', 'PGPASSWORD=altereddev', container, 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', dbName],
+    [
+      'exec',
+      '-i',
+      '-e',
+      `PGPASSWORD=${PG_PASSWORD}`,
+      container,
+      'psql',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-U',
+      'postgres',
+      '-d',
+      dbName,
+    ],
     { input: sql, encoding: 'utf8' },
   );
   if (res.status !== 0) {
-    throw new Error(`PostgreSQL (${dbName}) error:\n${res.stderr}\nSQL preview:\n${sql.slice(0, 500)}`);
+    const detail = res.stderr || res.error?.message || `exit code ${res.status}`;
+    throw new Error(`PostgreSQL (${dbName}) error:\n${detail}\nSQL preview:\n${sql.slice(0, 500)}`);
   }
   return res.stdout;
 }
@@ -205,7 +333,7 @@ function queryPostgresRows(container, dbName, sql) {
       'exec',
       '-i',
       '-e',
-      'PGPASSWORD=altereddev',
+      `PGPASSWORD=${PG_PASSWORD}`,
       container,
       'psql',
       '-v',
@@ -222,17 +350,38 @@ function queryPostgresRows(container, dbName, sql) {
     { input: sql, encoding: 'utf8' },
   );
   if (res.status !== 0) {
-    throw new Error(`PostgreSQL (${dbName}) query error:\n${res.stderr}\nSQL:\n${sql}`);
+    const detail = res.stderr || res.error?.message || `exit code ${res.status}`;
+    throw new Error(`PostgreSQL (${dbName}) query error:\n${detail}\nSQL:\n${sql}`);
   }
   return res.stdout
+    .replace(/(?:\r?\n)+$/, '')
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
+    .filter((l) => l.length > 0)
     .map((l) => l.split('\t'));
 }
 
+function parseJsonArraySetting(settingName, raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    throw new Error(
+      `Refusing to overwrite dev_site_settings.${settingName}: existing value is invalid JSON (${err.message}).`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      `Refusing to overwrite dev_site_settings.${settingName}: expected a JSON array.`,
+    );
+  }
+  return parsed;
+}
+
 async function httpJson(url, options = {}) {
-  const res = await fetch(url, options);
+  const signal = options.signal ?? AbortSignal.timeout(HTTP_TIMEOUT_MS);
+  const res = await fetch(url, { ...options, signal });
   const text = await res.text();
   let json = null;
   try {
@@ -311,28 +460,22 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
   );
   const settingsMap = Object.fromEntries(settingRows.map((r) => [r.key, r.value ?? '']));
 
-  let existingSeasons = [];
-  try {
-    const parsed = JSON.parse(settingsMap.re_frontier_seasons || '[]');
-    if (Array.isArray(parsed)) existingSeasons = parsed;
-  } catch {
-    existingSeasons = [];
-  }
+  const existingSeasons = parseJsonArraySetting(
+    're_frontier_seasons',
+    settingsMap.re_frontier_seasons,
+  );
   const seedSeasonIds = new Set(seedSeasons.map((s) => s.id));
   const mergedSeasons = [
     ...existingSeasons.filter((s) => s && !seedSeasonIds.has(s.id)),
     ...seedSeasons,
   ];
 
-  // Brand logos
+  // Brand logos (preserve source file extension so filename matches image bytes/MIME)
   const brandsUploadDir = path.join(websiteRepo, 'uploads', 'p_reunion-events', 'brands');
-  const sourceLogoCandidates = [
-    path.join(websiteRepo, 'docker', 'stack', 'reunion-logo.png'),
-    path.join(websiteRepo, 'uploads', 'logo', '20260513_155720_4f49c889.png'),
-  ];
+  const sourceLogoCandidates = [path.join(websiteRepo, 'docker', 'stack', 'reunion-logo.png')];
   const logoDir = path.join(websiteRepo, 'uploads', 'logo');
   if (fs.existsSync(logoDir)) {
-    for (const f of fs.readdirSync(logoDir)) {
+    for (const f of fs.readdirSync(logoDir).sort()) {
       if (/\.(png|webp|jpg|jpeg)$/i.test(f)) {
         sourceLogoCandidates.push(path.join(logoDir, f));
       }
@@ -340,10 +483,15 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
   }
   const sourceLogo = sourceLogoCandidates.find((p) => fs.existsSync(p));
   if (!sourceLogo) {
-    throw new Error('No source logo PNG/image found in alteredcore-website to create event brand logos.');
+    throw new Error('No source logo image found in alteredcore-website to create event brand logos.');
   }
 
-  const brandFiles = ['brand_seed_nuc.png', 'brand_seed_sdu.png', 'brand_seed_weekly.png', 'frontier_seed.png'];
+  const logoExt = path.extname(sourceLogo).toLowerCase() || '.png';
+  const nucLogoFile = `brand_seed_nuc${logoExt}`;
+  const sduLogoFile = `brand_seed_sdu${logoExt}`;
+  const weeklyLogoFile = `brand_seed_weekly${logoExt}`;
+  const defaultFrontierLogoFile = `frontier_seed${logoExt}`;
+  const brandFiles = [nucLogoFile, sduLogoFile, weeklyLogoFile, defaultFrontierLogoFile];
   if (!dryRun) {
     fs.mkdirSync(brandsUploadDir, { recursive: true });
     for (const filename of brandFiles) {
@@ -362,7 +510,7 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
       match_series: 'NUC',
       source: 'bga',
       show_every_weekday: 0,
-      logo_file: 'brand_seed_nuc.png',
+      logo_file: nucLogoFile,
     },
     {
       id: 'seed_sdu',
@@ -371,7 +519,7 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
       match_series: 'SDU',
       source: 'bga',
       show_every_weekday: 0,
-      logo_file: 'brand_seed_sdu.png',
+      logo_file: sduLogoFile,
     },
     {
       id: 'seed_weekly',
@@ -380,34 +528,34 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
       match_series: '',
       source: 'all',
       show_every_weekday: 1,
-      logo_file: 'brand_seed_weekly.png',
+      logo_file: weeklyLogoFile,
     },
   ];
-  let existingBrands = [];
-  try {
-    const parsed = JSON.parse(settingsMap.re_event_brands || '[]');
-    if (Array.isArray(parsed)) existingBrands = parsed;
-  } catch {
-    existingBrands = [];
-  }
+  const existingBrands = parseJsonArraySetting('re_event_brands', settingsMap.re_event_brands);
   const seedBrandIds = new Set(seedBrands.map((b) => b.id));
   const mergedBrands = [
     ...existingBrands.filter((b) => b && !seedBrandIds.has(b.id)),
     ...seedBrands,
   ];
 
-  const frontierLogo = (settingsMap.re_frontier_logo_file || '').trim() || 'frontier_seed.png';
+  const frontierLogo = (settingsMap.re_frontier_logo_file || '').trim() || defaultFrontierLogoFile;
 
-  // BGA tournaments JSON
+  // BGA tournaments JSON (preserve all existing non-seed rows without deleting baseline entries)
   const bgaJsonPath = path.join(websiteRepo, 'features', 'events', 'data', 'bga-tournaments.json');
   let existingBga = [];
+  let existingSourceTz = null;
   if (fs.existsSync(bgaJsonPath)) {
+    let parsed;
     try {
-      const parsed = JSON.parse(fs.readFileSync(bgaJsonPath, 'utf8'));
-      if (Array.isArray(parsed.tournaments)) existingBga = parsed.tournaments;
-    } catch {
-      existingBga = [];
+      parsed = JSON.parse(fs.readFileSync(bgaJsonPath, 'utf8'));
+    } catch (err) {
+      throw new Error(
+        `Refusing to overwrite ${bgaJsonPath}: existing file is invalid JSON (${err.message}).`,
+      );
     }
+    if (Array.isArray(parsed?.tournaments)) existingBga = parsed.tournaments;
+    const rawTz = parsed?.datetime_timezone || parsed?.timezone;
+    if (typeof rawTz === 'string' && rawTz.trim() !== '') existingSourceTz = rawTz.trim();
   }
 
   const todayYmd = formatParisYmd(now, 0);
@@ -549,7 +697,7 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
       name: 'Frontier Cup — En cours (Round 2)',
       series: 'SDU Frontier Open',
       category: 'Filtered',
-      start_datetime: formatParisDatetime(now, 11, '20:00'),
+      start_datetime: formatParisDatetime(now, 0, '18:00'),
       tournament_format: 'Swiss System',
       deck_format: 'Frontier',
       deck_format_detail: '40-60 cards, Frontier allowlist',
@@ -723,11 +871,13 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
   ];
 
   const seedIds = new Set(seedTournaments.map((t) => String(t.id)));
-  const keptExisting = existingBga.filter((t) => {
-    if (!t || seedIds.has(String(t.id))) return false;
-    const dt = String(t.start_datetime || t.start_date || '').slice(0, 10);
-    return dt >= todayYmd;
-  });
+  const keptExisting = existingBga
+    .filter((t) => t && !seedIds.has(String(t.id)))
+    .map((t) =>
+      existingSourceTz && existingSourceTz !== 'Europe/Paris' && !t.start_timezone
+        ? { ...t, start_timezone: existingSourceTz }
+        : t,
+    );
   const mergedBga = [...keptExisting, ...seedTournaments];
   const payload = {
     scraped_at: todayYmd,
@@ -740,7 +890,9 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
 
   if (!dryRun) {
     fs.mkdirSync(path.dirname(bgaJsonPath), { recursive: true });
-    fs.writeFileSync(bgaJsonPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    const tmpPath = `${bgaJsonPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmpPath, bgaJsonPath);
 
     const nowUtc = new Date().toISOString().slice(0, 19).replace('T', ' ');
     const sql = `
@@ -760,11 +912,11 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
 }
 
 // ---------------------------------------------------------------------------
-// Module 2: Website MariaDB CMS + Plugins
+// Module 2: Website MariaDB CMS + Features
 // ---------------------------------------------------------------------------
 
 async function seedWebsite({ websiteDb, dryRun }) {
-  console.log('\n[website] Seeding MariaDB CMS, plugins, votes, creatures & favorites...');
+  console.log('\n[website] Seeding MariaDB CMS, features, votes, creatures & favorites...');
   if (!websiteDb) {
     console.log('  [skip] altered-website-db container not running.');
     return;
@@ -805,13 +957,17 @@ async function seedWebsite({ websiteDb, dryRun }) {
   const aliceId = userIdsBySub[TEST_USERS.alice.sub];
   const bobId = userIdsBySub[TEST_USERS.bob.sub];
 
-  // 2. Deck Contest Vote window + sample votes
+  // 2. Deck Contest Vote window (dev_site_settings; legacy plugin_dcv_settings retired by migration_012) + sample votes
   const dcvDecks = queryMariaDbRows(
     websiteDb,
     'SELECT id FROM dev_plugin_dcv_decks WHERE active = 1 ORDER BY position ASC, id ASC;',
   );
+  const plannedBobVotes = dcvDecks.slice(0, 12);
+  const plannedAliceVotes = dcvDecks.slice(0, 6);
   let dcvVoteInserts = 0;
-  if (!dryRun) {
+  if (dryRun) {
+    dcvVoteInserts = plannedBobVotes.length + plannedAliceVotes.length;
+  } else {
     execMariaDb(
       websiteDb,
       `
@@ -819,33 +975,29 @@ async function seedWebsite({ websiteDb, dryRun }) {
         ('dcv_opens_at', ${sqlStr(opensAt)}),
         ('dcv_closes_at', ${sqlStr(closesAt)})
       ON DUPLICATE KEY UPDATE \`value\` = VALUES(\`value\`);
-
-      INSERT INTO dev_plugin_dcv_settings (\`key\`, \`value\`) VALUES
-        ('opens_at', ${sqlStr(opensAt)}),
-        ('closes_at', ${sqlStr(closesAt)})
-      ON DUPLICATE KEY UPDATE \`value\` = VALUES(\`value\`);
       `,
     );
 
     if (dcvDecks.length > 0 && bobId && aliceId) {
       const tiersPattern = [5, 4, 4, 3, 3, 3, 2, 2, 1, 5, 4, 2];
       const voteValues = [];
-      dcvDecks.slice(0, 12).forEach((d, idx) => {
+      plannedBobVotes.forEach((d, idx) => {
         const tier = tiersPattern[idx % tiersPattern.length];
         const frustrating = idx === 1 || idx === 4 || idx === 8 ? 1 : 0;
         voteValues.push(`(${bobId}, ${sqlStr(d.id)}, ${tier}, ${frustrating})`);
       });
-      dcvDecks.slice(0, 6).forEach((d, idx) => {
+      plannedAliceVotes.forEach((d, idx) => {
         const tier = [5, 4, 3, 3, 2, 4][idx];
         const frustrating = idx === 2 ? 1 : 0;
         voteValues.push(`(${aliceId}, ${sqlStr(d.id)}, ${tier}, ${frustrating})`);
       });
       if (voteValues.length > 0) {
-        execMariaDb(
+        const resRows = queryMariaDbRows(
           websiteDb,
-          `INSERT IGNORE INTO dev_plugin_dcv_votes (user_id, deck_id, tier, frustrating) VALUES ${voteValues.join(', ')};`,
+          `INSERT IGNORE INTO dev_plugin_dcv_votes (user_id, deck_id, tier, frustrating) VALUES ${voteValues.join(', ')};
+           SELECT ROW_COUNT() AS inserted;`,
         );
-        dcvVoteInserts = voteValues.length;
+        dcvVoteInserts = Number(resRows[0]?.inserted || 0);
       }
     }
   }
@@ -1082,38 +1234,65 @@ async function seedWebsite({ websiteDb, dryRun }) {
   // 7. RSS Feeds & Cache
   const newsCatRows = queryMariaDbRows(websiteDb, 'SELECT id, slug FROM dev_news_categories ORDER BY id ASC;');
   const firstCatId = newsCatRows[0] ? Number(newsCatRows[0].id) : null;
-  const secondCatId = newsCatRows[2] ? Number(newsCatRows[2].id) : firstCatId;
+  const secondCatRow =
+    newsCatRows.find((r) => r.slug === 'lore') ?? newsCatRows[1] ?? newsCatRows[0] ?? null;
+  const secondCatId = secondCatRow ? Number(secondCatRow.id) : firstCatId;
 
   const existingFeeds = new Set(
     queryMariaDbRows(websiteDb, 'SELECT name FROM dev_rss_feeds;').map((r) => r.name),
   );
-  const seedFeeds = [
+  const allSeedFeeds = [
     {
       name: 'Altered Re:Union Dev Feed',
-      url: 'https://altered.re/rss.php?lang=en',
-      url_fr: 'https://altered.re/rss.php?lang=fr',
+      url: 'https://altered.re/pages/rss?lang=en',
+      url_fr: 'https://altered.re/pages/rss?lang=fr',
       category_id: firstCatId,
+      refresh_minutes: 60,
       sort_order: 10,
     },
     {
+      // Synthetic unresolvable .example.test domain: use max SMALLINT UNSIGNED refresh interval
+      // (~45 days) so spaReplyAndRefreshRss() never loops on repeated 10s DNS timeouts after 1 h.
       name: 'Competitive Meta Digest',
       url: 'https://meta.altered.example.test/feed.xml',
       url_fr: 'https://meta.altered.example.test/feed-fr.xml',
       category_id: secondCatId,
+      refresh_minutes: 65535,
       sort_order: 20,
     },
-  ].filter((f) => !existingFeeds.has(f.name));
+  ];
+  const seedFeeds = allSeedFeeds.filter((f) => !existingFeeds.has(f.name));
 
-  if (!dryRun && seedFeeds.length > 0) {
-    const vals = seedFeeds
-      .map(
-        (f) =>
-          `(${sqlStr(f.name)}, ${sqlStr(f.url)}, ${sqlStr(f.url_fr)}, ${f.category_id ?? 'NULL'}, 60, 1, ${f.sort_order}, NOW())`,
-      )
-      .join(', ');
+  if (!dryRun) {
+    if (seedFeeds.length > 0) {
+      const vals = seedFeeds
+        .map(
+          (f) =>
+            `(${sqlStr(f.name)}, ${sqlStr(f.url)}, ${sqlStr(f.url_fr)}, ${f.category_id ?? 'NULL'}, ${f.refresh_minutes}, 1, ${f.sort_order}, NOW())`,
+        )
+        .join(', ');
+      execMariaDb(
+        websiteDb,
+        `INSERT INTO dev_rss_feeds (name, url, url_fr, category_id, refresh_minutes, is_visible, sort_order, last_fetched_at) VALUES ${vals};`,
+      );
+    }
+    // Keep already-seeded feeds repaired (migrate old /rss.php URL & bump dummy refresh interval) and fresh.
     execMariaDb(
       websiteDb,
-      `INSERT INTO dev_rss_feeds (name, url, url_fr, category_id, refresh_minutes, is_visible, sort_order, last_fetched_at) VALUES ${vals};`,
+      `
+      UPDATE dev_rss_feeds
+      SET url = 'https://altered.re/pages/rss?lang=en',
+          url_fr = 'https://altered.re/pages/rss?lang=fr',
+          last_fetched_at = NOW()
+      WHERE name = 'Altered Re:Union Dev Feed'
+        AND url IN ('https://altered.re/rss.php?lang=en', 'https://altered.re/pages/rss?lang=en');
+
+      UPDATE dev_rss_feeds
+      SET refresh_minutes = 65535,
+          last_fetched_at = NOW()
+      WHERE name = 'Competitive Meta Digest'
+        AND url = 'https://meta.altered.example.test/feed.xml';
+      `,
     );
   }
 
@@ -1122,44 +1301,52 @@ async function seedWebsite({ websiteDb, dryRun }) {
   const feed1Id = feedIdByName['Altered Re:Union Dev Feed'];
   const feed2Id = feedIdByName['Competitive Meta Digest'];
 
-  if (!dryRun && feed1Id && feed2Id) {
+  if (!dryRun && (feed1Id || feed2Id)) {
     const rssItems = [
-      {
-        feed_id: feed1Id,
-        lang: 'fr',
-        guid: 'seed-rss-1-fr',
-        title: 'Mise à jour de l’environnement de test Altered Re:Union',
-        link: 'https://altered.re/pages/news',
-        description: 'Article RSS de test en français pour vérifier l’affichage des flux externes.',
-        daysAgo: -1,
-      },
-      {
-        feed_id: feed1Id,
-        lang: 'en',
-        guid: 'seed-rss-1-en',
-        title: 'Altered Re:Union Dev Environment Update',
-        link: 'https://altered.re/pages/news',
-        description: 'Sample English RSS item to verify external feed caching and rendering.',
-        daysAgo: -1,
-      },
-      {
-        feed_id: feed2Id,
-        lang: 'fr',
-        guid: 'seed-rss-2-fr',
-        title: 'Analyse Meta Frontier — Top 8 de la semaine',
-        link: 'https://altered.re/pages/decks',
-        description: 'Récapitulatif des meilleurs decks Axiom, Lyra et Bravos du moment.',
-        daysAgo: -3,
-      },
-      {
-        feed_id: feed2Id,
-        lang: 'en',
-        guid: 'seed-rss-2-en',
-        title: 'Frontier Meta Breakdown — Weekly Top 8',
-        link: 'https://altered.re/pages/decks',
-        description: 'Weekly snapshot of top Axiom, Lyra and Bravos decks in Frontier.',
-        daysAgo: -3,
-      },
+      ...(feed1Id
+        ? [
+            {
+              feed_id: feed1Id,
+              lang: 'fr',
+              guid: 'seed-rss-1-fr',
+              title: 'Mise à jour de l’environnement de test Altered Re:Union',
+              link: 'https://altered.re/pages/news',
+              description: 'Article RSS de test en français pour vérifier l’affichage des flux externes.',
+              daysAgo: -1,
+            },
+            {
+              feed_id: feed1Id,
+              lang: 'en',
+              guid: 'seed-rss-1-en',
+              title: 'Altered Re:Union Dev Environment Update',
+              link: 'https://altered.re/pages/news',
+              description: 'Sample English RSS item to verify external feed caching and rendering.',
+              daysAgo: -1,
+            },
+          ]
+        : []),
+      ...(feed2Id
+        ? [
+            {
+              feed_id: feed2Id,
+              lang: 'fr',
+              guid: 'seed-rss-2-fr',
+              title: 'Analyse Meta Frontier — Top 8 de la semaine',
+              link: 'https://altered.re/pages/decks',
+              description: 'Récapitulatif des meilleurs decks Axiom, Lyra et Bravos du moment.',
+              daysAgo: -3,
+            },
+            {
+              feed_id: feed2Id,
+              lang: 'en',
+              guid: 'seed-rss-2-en',
+              title: 'Frontier Meta Breakdown — Weekly Top 8',
+              link: 'https://altered.re/pages/decks',
+              description: 'Weekly snapshot of top Axiom, Lyra and Bravos decks in Frontier.',
+              daysAgo: -3,
+            },
+          ]
+        : []),
     ];
     const rssVals = rssItems
       .map((item) => {
@@ -1237,20 +1424,22 @@ async function seedWebsite({ websiteDb, dryRun }) {
   }
 
   // 10. Card Favorites (dev_plugin_cac_favorites)
+  // Store full rarity.reference strings ('COMMON'/'RARE'/'EXALTED'/'UNIQUE') and actual card
+  // faction codes (R2 cards are out-of-faction rares) so SQL filtering matches the SPA & search API.
   if (!dryRun && aliceId && bobId) {
     const favCards = [
-      ['ALT_CORE_B_AX_01_C', 'AX', 'C', 'CORE'],
-      ['ALT_CORE_B_AX_09_C', 'AX', 'C', 'CORE'],
-      ['ALT_ALIZE_B_AX_35_C', 'AX', 'C', 'ALIZE'],
-      ['ALT_BISE_B_AX_56_C', 'AX', 'C', 'BISE'],
-      ['ALT_CORE_B_BR_01_C', 'BR', 'C', 'CORE'],
-      ['ALT_CORE_B_BR_07_R1', 'BR', 'R1', 'CORE'],
-      ['ALT_CORE_B_LY_03_C', 'LY', 'C', 'CORE'],
-      ['ALT_EOLE_B_LY_113_R1', 'LY', 'R1', 'EOLE'],
-      ['ALT_CORE_B_MU_01_C', 'MU', 'C', 'CORE'],
-      ['ALT_CORE_B_MU_16_R2', 'MU', 'R2', 'CORE'],
-      ['ALT_CORE_B_OR_01_C', 'OR', 'C', 'CORE'],
-      ['ALT_CORE_B_YZ_01_C', 'YZ', 'C', 'CORE'],
+      ['ALT_CORE_B_AX_01_C', 'AX', 'COMMON', 'CORE'],
+      ['ALT_CORE_B_AX_09_C', 'AX', 'COMMON', 'CORE'],
+      ['ALT_ALIZE_B_AX_35_C', 'AX', 'COMMON', 'ALIZE'],
+      ['ALT_BISE_B_AX_56_C', 'AX', 'COMMON', 'BISE'],
+      ['ALT_CORE_B_BR_01_C', 'BR', 'COMMON', 'CORE'],
+      ['ALT_CORE_B_BR_07_R1', 'BR', 'RARE', 'CORE'],
+      ['ALT_CORE_B_LY_03_C', 'LY', 'COMMON', 'CORE'],
+      ['ALT_EOLE_B_LY_113_R1', 'LY', 'RARE', 'EOLE'],
+      ['ALT_CORE_B_MU_01_C', 'MU', 'COMMON', 'CORE'],
+      ['ALT_CORE_B_MU_16_R2', 'LY', 'RARE', 'CORE'], // out-of-faction Lyra rare
+      ['ALT_CORE_B_OR_01_C', 'OR', 'COMMON', 'CORE'],
+      ['ALT_CORE_B_YZ_01_C', 'YZ', 'COMMON', 'CORE'],
     ];
     const favValues = [];
     for (const [ref, faction, rarity, set] of favCards) {
@@ -1261,46 +1450,45 @@ async function seedWebsite({ websiteDb, dryRun }) {
     }
     execMariaDb(
       websiteDb,
-      `INSERT IGNORE INTO dev_plugin_cac_favorites (user_id, card_ref, faction, rarity, card_set) VALUES ${favValues.join(', ')};`,
+      `INSERT INTO dev_plugin_cac_favorites (user_id, card_ref, faction, rarity, card_set)
+       VALUES ${favValues.join(', ')}
+       ON DUPLICATE KEY UPDATE
+         faction = VALUES(faction),
+         rarity = VALUES(rarity),
+         card_set = VALUES(card_set);`,
     );
   }
 
-  // 11. Hello World messages
-  const hwCount = Number(
-    queryMariaDbRows(websiteDb, 'SELECT COUNT(*) AS cnt FROM dev_plugin_hw_messages;')[0]?.cnt || 0,
-  );
-  if (!dryRun && hwCount === 0) {
-    execMariaDb(
-      websiteDb,
-      `INSERT INTO dev_plugin_hw_messages (text, author) VALUES
-        ('Bienvenue dans l’environnement de dev Altered Re:Union !', 'alice'),
-        ('Hello World plugin ready for testing.', 'bob');`,
-    );
-  }
-
+  const dcvVoteLabel = dryRun ? `up to ${dcvVoteInserts} (dry-run)` : `${dcvVoteInserts}`;
   console.log(
-    `  -> Users(alice=${aliceId}, bob=${bobId}), DCV votes seeded=${dcvVoteInserts}, Announcements+${announcements.length}, Projects+${seedProjects.length}, Builders+${seedBuilders.length}, Feeds+${seedFeeds.length}, News+${seedNews.length}`,
+    `  -> Users(alice=${aliceId ?? '(new)'}, bob=${bobId ?? '(new)'}), DCV votes seeded=${dcvVoteLabel}, Announcements+${announcements.length}, Projects+${seedProjects.length}, Builders+${seedBuilders.length}, Feeds+${seedFeeds.length}, News+${seedNews.length}`,
   );
 }
 
 // ---------------------------------------------------------------------------
-// Module 3: Decks API (http://localhost:8001 + PostgreSQL altered_deck)
+// Module 3: Decks API (http://localhost:8001 + altered_deck -> DeckApi sync)
 // ---------------------------------------------------------------------------
 
-function buildDeckFixtures() {
-  const communityDecksPath = path.resolve(
-    resolveReposDir(),
-    'alteredcore-website',
-    'docker',
-    'stack',
-    'community-decks.json',
-  );
+function buildDeckFixtures(websiteRepo) {
+  const communityDecksPath = path.join(websiteRepo, 'docker', 'stack', 'community-decks.json');
   let communityDecks = [];
   if (fs.existsSync(communityDecksPath)) {
-    communityDecks = JSON.parse(fs.readFileSync(communityDecksPath, 'utf8'));
+    try {
+      const parsed = JSON.parse(fs.readFileSync(communityDecksPath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        communityDecks = parsed;
+      } else {
+        console.warn(`  [warn] ${communityDecksPath} is not a JSON array; skipping community deck fixtures.`);
+      }
+    } catch (err) {
+      console.warn(`  [warn] Could not parse ${communityDecksPath} (${err.message}); skipping community deck fixtures.`);
+    }
+  } else {
+    console.warn(`  [warn] ${communityDecksPath} not found; skipping 8 community deck fixtures.`);
   }
 
-  const pickCommunity = (namePrefix) => communityDecks.find((d) => d.name.startsWith(namePrefix));
+  const pickCommunity = (namePrefix) =>
+    communityDecks.find((d) => typeof d?.name === 'string' && d.name.startsWith(namePrefix));
 
   // Build 40-card Axiom Standard deck featuring cards alice owns alt-arts for
   const standardAxiomCards = [
@@ -1385,7 +1573,12 @@ function buildDeckFixtures() {
   const defs = [];
   const addCommunity = (alteredId, prefix, owner, description, viewCount) => {
     const c = pickCommunity(prefix);
-    if (!c) return;
+    if (!c) {
+      if (communityDecks.length > 0) {
+        console.warn(`  [warn] Community deck fixture '${prefix}' not found in community-decks.json; skipping ${alteredId}.`);
+      }
+      return;
+    }
     defs.push({
       alteredId,
       owner,
@@ -1566,10 +1759,41 @@ function buildDeckFixtures() {
   return defs;
 }
 
-async function seedDecks({ decksPg, dryRun }) {
+function syncLegacyDecksToDeckApi({ deckApi, dryRun }) {
+  if (!deckApi) {
+    console.log('  [info] altered-deckapi container not running; skipping DeckApi import-legacy sync.');
+    return;
+  }
+  if (dryRun) {
+    console.log('  -> [dry-run] Would run DeckApi import-legacy to sync decks, upvotes & views into DeckApi.');
+    return;
+  }
+  console.log('  -> Syncing decks from altered-decks-pg into DeckApi (import-legacy)...');
+  const sourceConn = `Host=altered-decks-pg;Database=altered_deck;Username=postgres;Password=${npgsqlConnValue(PG_PASSWORD)}`;
+  const res = spawnSync(
+    'docker',
+    ['exec', deckApi, 'dotnet', '/app/DeckApi.dll', 'import-legacy', '--source', sourceConn],
+    { encoding: 'utf8' },
+  );
+  if (res.status !== 0) {
+    const detail = res.stderr || res.error?.message || '';
+    throw new Error(`DeckApi import-legacy failed (exit ${res.status}):\n${detail}\n${res.stdout || ''}`);
+  }
+  const summaryLine = (res.stdout || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(-1)[0];
+  if (summaryLine) console.log(`  -> DeckApi sync: ${summaryLine}`);
+}
+
+async function seedDecks({ decksPg, deckApi, websiteRepo, dryRun }) {
   console.log('\n[decks] Seeding community & personal decks across all formats...');
   if (!decksPg) {
-    console.log('  [skip] altered-decks-pg container not running.');
+    const hint = deckApi
+      ? ' (enable Services:decks:Enabled to seed via altered-decks-api and sync into DeckApi)'
+      : '';
+    console.log(`  [skip] altered-decks-pg container not running${hint}.`);
     return;
   }
 
@@ -1591,7 +1815,8 @@ async function seedDecks({ decksPg, dryRun }) {
   );
   const deckIdByAlteredId = Object.fromEntries(existingRows.map(([aid, id]) => [aid, id]));
 
-  const defs = buildDeckFixtures();
+  const defs = buildDeckFixtures(websiteRepo);
+  const defAlteredIds = new Set(defs.map((d) => d.alteredId));
   let created = 0;
 
   for (const def of defs) {
@@ -1655,11 +1880,11 @@ async function seedDecks({ decksPg, dryRun }) {
   let upvotesAdded = 0;
   for (const [voter, alteredId] of upvotePairs) {
     const deckId = deckIdByAlteredId[alteredId];
-    if (!deckId) continue;
+    if (!deckId && !(dryRun && defAlteredIds.has(alteredId))) continue;
     const key = `${alteredId}:${TEST_USERS[voter].sub}`;
     if (existingUpvotes.has(key)) continue;
     if (!dryRun) {
-      const res = await httpJson(`${DECKS_API_URL}/api/decks/${deckId}/upvote`, {
+      const res = await httpJson(`${DECKS_API_URL}/api/decks/${encodeURIComponent(deckId)}/upvote`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${tokens[voter]}`,
@@ -1673,21 +1898,24 @@ async function seedDecks({ decksPg, dryRun }) {
     upvotesAdded++;
   }
 
-  // View counts (only set when view_count = 0 so real increments aren't overwritten)
+  // View counts (only set when view_count = 0 so real increments aren't overwritten; bump
+  // updated_at so DeckApi's import-legacy picks up the change on previously imported decks).
   if (!dryRun) {
     const viewUpdates = defs
       .filter((d) => d.viewCount > 0 && deckIdByAlteredId[d.alteredId])
       .map(
         (d) =>
-          `UPDATE deck SET view_count = ${d.viewCount} WHERE altered_id = ${pgStr(d.alteredId)} AND view_count = 0;`,
+          `UPDATE deck SET view_count = ${d.viewCount}, updated_at = NOW() AT TIME ZONE 'UTC' WHERE altered_id = ${pgStr(d.alteredId)} AND view_count = 0;`,
       );
     if (viewUpdates.length > 0) {
       execPostgres(decksPg, 'altered_deck', viewUpdates.join('\n'));
     }
   }
 
+  syncLegacyDecksToDeckApi({ deckApi, dryRun });
+
   console.log(
-    `  -> Decks created: ${created} (total seeded tracked: ${Object.keys(deckIdByAlteredId).length}), Upvotes added: ${upvotesAdded}`,
+    `  -> Decks created: ${created}${dryRun ? ' (dry-run)' : ''} (existing tracked: ${Object.keys(deckIdByAlteredId).length}), Upvotes added: ${upvotesAdded}`,
   );
 }
 
@@ -1695,12 +1923,8 @@ async function seedDecks({ decksPg, dryRun }) {
 // Module 4: Collection API (http://localhost:8002)
 // ---------------------------------------------------------------------------
 
-async function seedCollection({ collectionPg, dryRun }) {
+async function seedCollection({ dryRun }) {
   console.log('\n[collection] Seeding physical collection & playsets for alice & bob...');
-  if (!collectionPg) {
-    console.log('  [skip] altered-collection-pg container not running.');
-    return;
-  }
 
   let aliceToken;
   let bobToken;
@@ -1837,14 +2061,37 @@ async function seedCollection({ collectionPg, dryRun }) {
 
   const rAlice = await sendBatch('alice', aliceToken, aliceCards);
   const rBob = await sendBatch('bob', bobToken, bobCards);
-  console.log(
-    `  -> alice: created=${rAlice.created}, skipped=${rAlice.skipped} | bob: created=${rBob.created}, skipped=${rBob.skipped}`,
-  );
+  if (dryRun) {
+    console.log(
+      `  -> [dry-run] Would submit batch up to alice=${aliceCards.length} cards, bob=${bobCards.length} cards (existing skipped server-side)`,
+    );
+  } else {
+    console.log(
+      `  -> alice: created=${rAlice.created}, skipped=${rAlice.skipped} | bob: created=${rBob.created}, skipped=${rBob.skipped}`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Module 5: AlteredOwnership (PostgreSQL ownershipdb, Event-Sourced)
 // ---------------------------------------------------------------------------
+
+const DEDICATED_ALT_SETS = new Set([
+  'DUSTERTOP', 'DUSTERCB', 'DUSTEROP',
+  'EOLETOP', 'EOLECB', 'EOLEOP',
+  'TCS3', 'WCS25', 'WCQ25', 'MUSUBI',
+  'JUDGE', 'WCF25', 'WCS26',
+]);
+
+// Matches AlteredOwnership.Server.Domain.CardReferenceParser.CoreKsAltArts
+const COREKS_ALT_ARTS = new Set([
+  'ALT_COREKS_B_AX_07', 'ALT_COREKS_B_AX_18',
+  'ALT_COREKS_B_BR_07', 'ALT_COREKS_B_BR_22',
+  'ALT_COREKS_B_LY_09', 'ALT_COREKS_B_LY_21',
+  'ALT_COREKS_B_MU_08', 'ALT_COREKS_B_MU_09',
+  'ALT_COREKS_B_OR_20', 'ALT_COREKS_B_OR_21',
+  'ALT_COREKS_B_YZ_11', 'ALT_COREKS_B_YZ_17',
+]);
 
 function computeEquinoxImportHash(cards) {
   const canonical = [...cards]
@@ -1854,21 +2101,25 @@ function computeEquinoxImportHash(cards) {
   return createHash('sha256').update(canonical, 'utf8').digest('hex').toUpperCase();
 }
 
-function isTrackedAltOrUnique(ref) {
-  const parts = ref.split('_');
+function isUniqueRef(ref) {
+  const parts = String(ref).split('_');
   if (parts.length >= 7 && parts[5] === 'U') return true;
   if (parts.length === 6 && /^\d+$/.test(parts[5])) return true;
+  return false;
+}
+
+function isTrackedAltOrUnique(ref) {
+  if (!ref || typeof ref !== 'string') return false;
+  if (isUniqueRef(ref)) return true;
+  const parts = ref.split('_');
   if (parts.length < 3) return false;
   const set = parts[1];
   const cat = parts[2];
   if (cat === 'A' || cat === 'P') return true;
-  const dedicated = new Set([
-    'DUSTERTOP', 'DUSTERCB', 'DUSTEROP',
-    'EOLETOP', 'EOLECB', 'EOLEOP',
-    'TCS3', 'WCS25', 'WCQ25', 'MUSUBI',
-    'JUDGE', 'WCF25', 'WCS26',
-  ]);
-  if (dedicated.has(set)) return true;
+  if (DEDICATED_ALT_SETS.has(set)) return true;
+  if (set === 'COREKS' && parts.length >= 5) {
+    return COREKS_ALT_ARTS.has(parts.slice(0, 5).join('_'));
+  }
   return false;
 }
 
@@ -1900,32 +2151,66 @@ async function seedOwnership({ ownershipPg, dryRun }) {
     `SELECT "KeycloakId", "Id"::text FROM "Users" WHERE "KeycloakId" IN (${pgStr(TEST_USERS.alice.sub)}, ${pgStr(TEST_USERS.bob.sub)});`,
   );
   const userIdBySub = Object.fromEntries(userRows.map(([k, id]) => [k, id]));
-  const aliceUid = userIdBySub[TEST_USERS.alice.sub];
-  const bobUid = userIdBySub[TEST_USERS.bob.sub];
-  if (!aliceUid || !bobUid) {
+  const aliceUid = userIdBySub[TEST_USERS.alice.sub] || null;
+  const bobUid = userIdBySub[TEST_USERS.bob.sub] || null;
+  if (!dryRun && (!aliceUid || !bobUid)) {
     throw new Error('Could not resolve alice/bob User IDs in ownershipdb.');
   }
 
-  // 2. Discover real alt-art catalog rows across factions
+  // 2. Discover real alt-art catalog rows balanced across ALL factions (per-faction window,
+  //    not a global LIMIT 120 which truncates inside BR and starves LY/MU/OR/YZ).
+  const parseCatalogRow = ([Reference, FamilyId, Faction, Rarity, Set]) => ({
+    Reference,
+    FamilyId: Number(FamilyId),
+    Faction,
+    Rarity,
+    Set,
+  });
+
   const catalogRows = queryPostgresRows(
+    ownershipPg,
+    'ownershipdb',
+    `WITH ranked AS (
+       SELECT "Reference", "FamilyId", "Faction", "Rarity", "Set",
+              ROW_NUMBER() OVER (PARTITION BY "Faction" ORDER BY "FamilyId", "SortOrder") AS rn
+       FROM "CardArtCatalog"
+       WHERE "IsBaseSet" = false
+         AND "Set" IN ('ALIZE','BISE','CORE','CYCLONE','DUSTER','EOLE','EOLECB','WCS25','WCS26','MUSUBI','FUGUE')
+     )
+     SELECT "Reference", "FamilyId"::text, "Faction", "Rarity", "Set"
+     FROM ranked
+     WHERE rn <= 20
+     ORDER BY "Faction", rn;`,
+  );
+  const trackedCatalog = catalogRows
+    .map(parseCatalogRow)
+    .filter((c) => isTrackedAltOrUnique(c.Reference));
+
+  // Resolve authoritative (FamilyId, Faction, Rarity, Set) from CardArtCatalog for pinned refs.
+  const pinnedFallbacks = [
+    { Reference: 'ALT_ALIZE_A_AX_35_C', FamilyId: 64, Faction: 'AX', Rarity: 'C', Set: 'ALIZE' },
+    { Reference: 'ALT_BISE_A_AX_56_C', FamilyId: 165, Faction: 'AX', Rarity: 'C', Set: 'BISE' },
+    { Reference: 'ALT_MUSUBI_B_AX_09_C', FamilyId: 304, Faction: 'AX', Rarity: 'C', Set: 'MUSUBI' },
+    { Reference: 'ALT_EOLECB_A_AX_106_C', FamilyId: 653, Faction: 'AX', Rarity: 'C', Set: 'EOLECB' },
+    { Reference: 'ALT_CORE_P_AX_01_C', FamilyId: 69, Faction: 'AX', Rarity: 'C', Set: 'CORE' },
+    { Reference: 'ALT_EOLECB_A_BR_107_C', FamilyId: 606, Faction: 'BR', Rarity: 'C', Set: 'EOLECB' },
+    { Reference: 'ALT_EOLECB_A_LY_107_R1', FamilyId: 588, Faction: 'LY', Rarity: 'R', Set: 'EOLECB' },
+  ];
+  const pinnedRows = queryPostgresRows(
     ownershipPg,
     'ownershipdb',
     `SELECT "Reference", "FamilyId"::text, "Faction", "Rarity", "Set"
      FROM "CardArtCatalog"
-     WHERE "IsBaseSet" = false
-       AND "Set" IN ('ALIZE','BISE','CORE','CYCLONE','DUSTER','EOLE','EOLECB','WCS25','WCS26','MUSUBI','FUGUE')
-     ORDER BY "Faction", "FamilyId", "SortOrder"
-     LIMIT 120;`,
+     WHERE "Reference" IN (${pinnedFallbacks.map((p) => pgStr(p.Reference)).join(',')});`,
   );
-  const trackedCatalog = catalogRows
-    .map(([Reference, FamilyId, Faction, Rarity, Set]) => ({
-      Reference,
-      FamilyId: Number(FamilyId),
-      Faction,
-      Rarity,
-      Set,
-    }))
-    .filter((c) => isTrackedAltOrUnique(c.Reference));
+  const catalogByRef = new Map();
+  for (const item of trackedCatalog) catalogByRef.set(item.Reference, item);
+  for (const row of pinnedRows) {
+    const item = parseCatalogRow(row);
+    catalogByRef.set(item.Reference, item);
+  }
+  const resolvePinned = (ref) =>
+    catalogByRef.get(ref) || pinnedFallbacks.find((p) => p.Reference === ref);
 
   const byFaction = {};
   for (const c of trackedCatalog) {
@@ -1944,51 +2229,60 @@ async function seedOwnership({ ownershipPg, dryRun }) {
     return picked;
   };
 
-  const aliceCatalogSelection = [
-    ...pickRefs(['AX', 'LY', 'MU', 'BR', 'OR', 'YZ'], 2),
-    { Reference: 'ALT_ALIZE_A_AX_35_C', FamilyId: 64, Faction: 'AX', Rarity: 'C', Set: 'ALIZE' },
-    { Reference: 'ALT_BISE_A_AX_56_C', FamilyId: 165, Faction: 'AX', Rarity: 'C', Set: 'BISE' },
-    { Reference: 'ALT_MUSUBI_B_AX_09_C', FamilyId: 304, Faction: 'AX', Rarity: 'C', Set: 'MUSUBI' },
-    { Reference: 'ALT_EOLECB_A_AX_106_C', FamilyId: 653, Faction: 'AX', Rarity: 'C', Set: 'EOLECB' },
-  ];
   // Deduplicate by Reference
   const dedup = (arr) => {
     const seen = new Set();
     return arr.filter((x) => {
-      if (seen.has(x.Reference)) return false;
+      if (!x || seen.has(x.Reference)) return false;
       seen.add(x.Reference);
       return true;
     });
   };
-  const aliceCatalogUnique = dedup(aliceCatalogSelection);
+
+  const aliceRewardCards = [
+    { Reference: 'ALT_CORE_P_AX_01_C', Quantity: 1 },
+    { Reference: 'ALT_WCS25_P_AX_01_C', Quantity: 1 },
+    { Reference: 'ALT_ALIZE_A_AX_35_C', Quantity: 2 },
+    { Reference: 'ALT_BISE_A_AX_56_C', Quantity: 3 },
+    { Reference: 'ALT_MUSUBI_B_AX_09_C', Quantity: 2 },
+    { Reference: 'ALT_EOLECB_A_AX_106_C', Quantity: 1 },
+  ];
+  const aliceRewardRefSet = new Set(aliceRewardCards.map((c) => c.Reference));
+  const aliceCatalogUnique = dedup(pickRefs(['AX', 'LY', 'MU', 'BR', 'OR', 'YZ'], 2)).filter(
+    (c) => !aliceRewardRefSet.has(c.Reference),
+  );
   const bobCatalogUnique = dedup([
     ...pickRefs(['BR', 'LY', 'OR', 'YZ', 'AX', 'MU'], 2),
-    { Reference: 'ALT_EOLECB_A_BR_107_C', FamilyId: 643, Faction: 'BR', Rarity: 'C', Set: 'EOLECB' },
-    { Reference: 'ALT_EOLECB_A_LY_107_R1', FamilyId: 644, Faction: 'LY', Rarity: 'R', Set: 'EOLECB' },
+    resolvePinned('ALT_EOLECB_A_BR_107_C'),
+    resolvePinned('ALT_EOLECB_A_LY_107_R1'),
   ]);
 
   // 3. Seed events + projections per user (skipped if '[Dev Seed]%' RewardEvent already exists)
   async function seedUserEvents(label, uid, altMode, config) {
-    const alreadySeeded = Number(
-      queryPostgresRows(
-        ownershipPg,
-        'ownershipdb',
-        `SELECT COUNT(*) FROM "OwnershipEvents" WHERE "UserId" = ${pgStr(uid)} AND "Payload"->>'AcquiredFrom' LIKE '[Dev Seed]%';`,
-      )[0]?.[0] || 0,
-    );
+    const alreadySeeded = uid
+      ? Number(
+          queryPostgresRows(
+            ownershipPg,
+            'ownershipdb',
+            `SELECT COUNT(*) FROM "OwnershipEvents" WHERE "UserId" = ${pgStr(uid)} AND "Payload"->>'AcquiredFrom' LIKE '[Dev Seed]%';`,
+          )[0]?.[0] || 0,
+        )
+      : 0;
     if (alreadySeeded > 0) {
       return { seeded: false, uniquesDrawn: 0 };
     }
 
-    const maxEvtId = Number(
-      queryPostgresRows(
-        ownershipPg,
-        'ownershipdb',
-        `SELECT COALESCE(MAX("UserEventId"), 0) FROM "OwnershipEvents" WHERE "UserId" = ${pgStr(uid)};`,
-      )[0]?.[0] || 0,
-    );
+    const maxEvtId = uid
+      ? Number(
+          queryPostgresRows(
+            ownershipPg,
+            'ownershipdb',
+            `SELECT COALESCE(MAX("UserEventId"), 0) FROM "OwnershipEvents" WHERE "UserId" = ${pgStr(uid)};`,
+          )[0]?.[0] || 0,
+        )
+      : 0;
 
-    // Pick undistributed uniques from UniqueCardStock
+    // Pick undistributed uniques from UniqueCardStock that aren't already owned
     const drawnUniques = [];
     for (const faction of config.uniqueFactions) {
       const excludeClause =
@@ -1998,12 +2292,19 @@ async function seedOwnership({ ownershipPg, dryRun }) {
       const rows = queryPostgresRows(
         ownershipPg,
         'ownershipdb',
-        `SELECT "CardReference" FROM "UniqueCardStock"
-         WHERE "IsDistributed" = false AND "Faction" = ${pgStr(faction)} ${excludeClause}
-         ORDER BY "RandomKey"
+        `SELECT s."CardReference" FROM "UniqueCardStock" s
+         WHERE s."IsDistributed" = false
+           AND s."Faction" = ${pgStr(faction)}
+           AND NOT EXISTS (SELECT 1 FROM "CardOwnerships" co WHERE co."CardReference" = s."CardReference")
+           ${excludeClause}
+         ORDER BY s."RandomKey"
          LIMIT 1;`,
       );
       if (rows[0]?.[0]) drawnUniques.push(rows[0][0]);
+    }
+
+    if (dryRun) {
+      return { seeded: true, uniquesDrawn: drawnUniques.length, label, newUser: !uid };
     }
 
     const importPayload = {
@@ -2027,19 +2328,21 @@ async function seedOwnership({ ownershipPg, dryRun }) {
     );
 
     let evtId = maxEvtId + 1;
-    // Event 1: EquinoxImport
-    sqlStatements.push(`
-      INSERT INTO "OwnershipEvents" ("UserId", "UserEventId", "Kind", "Payload", "CreatedAt", "PayloadHash", "ExportedAt")
-      VALUES (
-        ${pgStr(uid)},
-        ${evtId++},
-        'EquinoxImport',
-        ${pgStr(JSON.stringify(importPayload))}::jsonb,
-        now() - interval '10 days',
-        ${pgStr(importHash)},
-        now() - interval '10 days'
-      );
-    `);
+    // Event 1: EquinoxImport (only when importCards is non-empty so hash is meaningful)
+    if (config.importCards.length > 0) {
+      sqlStatements.push(`
+        INSERT INTO "OwnershipEvents" ("UserId", "UserEventId", "Kind", "Payload", "CreatedAt", "PayloadHash", "ExportedAt")
+        VALUES (
+          ${pgStr(uid)},
+          ${evtId++},
+          'EquinoxImport',
+          ${pgStr(JSON.stringify(importPayload))}::jsonb,
+          now() - interval '10 days',
+          ${pgStr(importHash)},
+          now() - interval '10 days'
+        );
+      `);
+    }
 
     // Event 2: RewardEvent
     sqlStatements.push(`
@@ -2095,12 +2398,14 @@ async function seedOwnership({ ownershipPg, dryRun }) {
     }
 
     for (const [ref, qty] of cardDeltas.entries()) {
-      const isUnique = drawnUniques.includes(ref) || isTrackedAltOrUnique(ref) && ref.split('_').length >= 7 && ref.split('_')[5] === 'U';
+      const isUnique = drawnUniques.includes(ref) || isUniqueRef(ref);
+      const conflictAction = isUnique
+        ? 'DO NOTHING'
+        : 'DO UPDATE SET "Quantity" = "CardOwnerships"."Quantity" + EXCLUDED."Quantity"';
       sqlStatements.push(`
         INSERT INTO "CardOwnerships" ("UserId", "CardReference", "Quantity", "IsUnique")
-        VALUES (${pgStr(uid)}, ${pgStr(ref)}, ${qty}, ${isUnique ? 'true' : 'false'})
-        ON CONFLICT ("UserId", "CardReference") DO UPDATE
-          SET "Quantity" = "CardOwnerships"."Quantity" + EXCLUDED."Quantity";
+        VALUES (${pgStr(uid)}, ${pgStr(ref)}, ${isUnique ? 1 : qty}, ${isUnique ? 'true' : 'false'})
+        ON CONFLICT ("UserId", "CardReference") ${conflictAction};
       `);
     }
 
@@ -2123,24 +2428,14 @@ async function seedOwnership({ ownershipPg, dryRun }) {
     }
 
     sqlStatements.push('COMMIT;');
-    if (!dryRun) {
-      execPostgres(ownershipPg, 'ownershipdb', sqlStatements.join('\n'));
-    }
-    return { seeded: true, uniquesDrawn: drawnUniques.length, label };
+    execPostgres(ownershipPg, 'ownershipdb', sqlStatements.join('\n'));
+    return { seeded: true, uniquesDrawn: drawnUniques.length, label, newUser: false };
   }
 
   const aliceImportCards = aliceCatalogUnique.slice(0, 10).map((c, idx) => ({
     Reference: c.Reference,
     Quantity: (idx % 3) + 1,
   }));
-  const aliceRewardCards = [
-    { Reference: 'ALT_CORE_P_AX_01_C', Quantity: 1 },
-    { Reference: 'ALT_WCS25_P_AX_01_C', Quantity: 1 },
-    { Reference: 'ALT_ALIZE_A_AX_35_C', Quantity: 2 },
-    { Reference: 'ALT_BISE_A_AX_56_C', Quantity: 3 },
-    { Reference: 'ALT_MUSUBI_B_AX_09_C', Quantity: 2 },
-    { Reference: 'ALT_EOLECB_A_AX_106_C', Quantity: 1 },
-  ];
   const aliceRewardBoosters = [
     { BoosterTypeKey: 'UNIQUE_RANDOM', Quantity: 5 }, // 2 opened -> 3 left
     { BoosterTypeKey: 'UNIQUE_RANDOM_EOLE', Quantity: 2 },
@@ -2180,25 +2475,34 @@ async function seedOwnership({ ownershipPg, dryRun }) {
     uniqueFactions: ['BR'],
   });
 
-  // 4. Alt-Art Preferences (UserCardArtPreferences) — ON CONFLICT DO NOTHING
-  if (!dryRun) {
+  // 4. Alt-Art Preferences (UserCardArtPreferences) — seeded only on initial user seed so
+  //    preferences a developer clears in the UI are not re-inserted on subsequent runs.
+  if (!dryRun && (resAlice.seeded || resBob.seeded)) {
     const prefRows = [];
-    const addPrefs = (uid, familyId, faction, rarity, ref, slots) => {
+    const addPrefsFromCatalog = (uid, ref, slots) => {
+      const entry = catalogByRef.get(ref);
+      if (!entry || !entry.FamilyId || !entry.Faction || !entry.Rarity) {
+        console.warn(`  [warn] Skipping alt-art preference for ${ref}: not found in CardArtCatalog.`);
+        return;
+      }
       for (const slot of slots) {
         prefRows.push(
-          `(${pgStr(uid)}, ${familyId}, ${pgStr(faction)}, ${pgStr(rarity)}, ${slot}, ${pgStr(ref)})`,
+          `(${pgStr(uid)}, ${entry.FamilyId}, ${pgStr(entry.Faction)}, ${pgStr(entry.Rarity)}, ${slot}, ${pgStr(entry.Reference)})`,
         );
       }
     };
-    addPrefs(aliceUid, 64, 'AX', 'C', 'ALT_ALIZE_A_AX_35_C', [1, 2]);
-    addPrefs(aliceUid, 165, 'AX', 'C', 'ALT_BISE_A_AX_56_C', [1, 2, 3]);
-    addPrefs(aliceUid, 304, 'AX', 'C', 'ALT_MUSUBI_B_AX_09_C', [1, 2]);
-    addPrefs(aliceUid, 69, 'AX', 'C', 'ALT_CORE_P_AX_01_C', [1]);
 
-    // Check bob's owned catalog entries in CardArtCatalog to add valid preferences
-    for (const c of bobCatalogUnique.slice(0, 3)) {
-      if (c.FamilyId && c.Faction && c.Rarity) {
-        addPrefs(bobUid, c.FamilyId, c.Faction, c.Rarity, c.Reference, [1]);
+    if (resAlice.seeded && aliceUid) {
+      addPrefsFromCatalog(aliceUid, 'ALT_ALIZE_A_AX_35_C', [1, 2]);
+      addPrefsFromCatalog(aliceUid, 'ALT_BISE_A_AX_56_C', [1, 2, 3]);
+      addPrefsFromCatalog(aliceUid, 'ALT_MUSUBI_B_AX_09_C', [1, 2]);
+      addPrefsFromCatalog(aliceUid, 'ALT_CORE_P_AX_01_C', [1]);
+    }
+
+    // Seed up to 3 slot-1 preferences for bob from references actually included in bobImportCards.
+    if (resBob.seeded && bobUid) {
+      for (const c of bobImportCards.slice(0, 3)) {
+        addPrefsFromCatalog(bobUid, c.Reference, [1]);
       }
     }
 
@@ -2226,45 +2530,55 @@ async function seedOwnership({ ownershipPg, dryRun }) {
   if (!dryRun && missingRefs.length > 0) {
     for (let i = 0; i < missingRefs.length; i += 100) {
       const chunk = missingRefs.slice(i, i + 100);
-      const res = await httpJson(`${CARDS_PROD_URL}/api/cards/batch`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ references: chunk }),
-      });
+      let res;
+      try {
+        res = await httpJson(`${CARDS_PROD_URL}/api/cards/batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ references: chunk }),
+        });
+      } catch (err) {
+        console.warn(`  [warn] Cards metadata backfill failed (${err.message}); skipping remaining.`);
+        break;
+      }
       if (!res.ok || !Array.isArray(res.json)) {
         console.warn(`  [warn] Cards metadata backfill failed (HTTP ${res.status}); skipping remaining.`);
         break;
       }
-      const insertVals = res.json.map((dto) => {
-        const ref = dto.reference;
-        const setCode = dto.set?.reference || ref.split('_')[1] || '';
-        const faction = dto.faction?.code || '';
-        const rarity = dto.rarity?.reference || '';
-        const cardType = dto.cardType?.reference || '';
-        const variation = dto.variation || '';
-        const subTypes = (dto.cardSubTypes || []).map((s) => s?.reference).filter(Boolean);
-        const subTypesSql =
-          subTypes.length > 0 ? `ARRAY[${subTypes.map(pgStr).join(',')}]::text[]` : 'ARRAY[]::text[]';
-        const intOrNull = (v) => (typeof v === 'number' ? String(v) : 'NULL');
-        return `(
-          ${pgStr(ref)},
-          ${pgStr(JSON.stringify(dto.name || {}))}::jsonb,
-          ${pgStr(JSON.stringify(dto.imagePath || {}))}::jsonb,
-          ${pgStr(setCode)},
-          ${pgStr(faction)},
-          ${pgStr(rarity)},
-          ${pgStr(cardType)},
-          ${pgStr(variation)},
-          ${subTypesSql},
-          ${dto.isBanned ? 'true' : 'false'},
-          ${dto.isSuspended ? 'true' : 'false'},
-          ${intOrNull(dto.mainCost)},
-          ${intOrNull(dto.recallCost)},
-          ${intOrNull(dto.forestPower)},
-          ${intOrNull(dto.mountainPower)},
-          ${intOrNull(dto.oceanPower)}
-        )`;
-      });
+      const insertVals = res.json
+        .filter((dto) => dto && typeof dto.reference === 'string' && dto.reference.trim() !== '')
+        .map((dto) => {
+          const ref = dto.reference.trim();
+          const setCode = dto.set?.reference || ref.split('_')[1] || '';
+          const faction = dto.faction?.code || '';
+          const rarity = dto.rarity?.reference || '';
+          const cardType = dto.cardType?.reference || '';
+          const variation = dto.variation || '';
+          const subTypes = (dto.cardSubTypes || []).map((s) => s?.reference).filter(Boolean);
+          const subTypesSql =
+            subTypes.length > 0 ? `ARRAY[${subTypes.map(pgStr).join(',')}]::text[]` : 'ARRAY[]::text[]';
+          const intOrNull = (v) => (Number.isInteger(v) ? String(v) : 'NULL');
+          const nameObj = dto.name && typeof dto.name === 'object' ? dto.name : {};
+          const imageObj = dto.imagePath && typeof dto.imagePath === 'object' ? dto.imagePath : {};
+          return `(
+            ${pgStr(ref)},
+            ${pgStr(JSON.stringify(nameObj))}::jsonb,
+            ${pgStr(JSON.stringify(imageObj))}::jsonb,
+            ${pgStr(setCode)},
+            ${pgStr(faction)},
+            ${pgStr(rarity)},
+            ${pgStr(cardType)},
+            ${pgStr(variation)},
+            ${subTypesSql},
+            ${dto.isBanned ? 'true' : 'false'},
+            ${dto.isSuspended ? 'true' : 'false'},
+            ${intOrNull(dto.mainCost)},
+            ${intOrNull(dto.recallCost)},
+            ${intOrNull(dto.forestPower)},
+            ${intOrNull(dto.mountainPower)},
+            ${intOrNull(dto.oceanPower)}
+          )`;
+        });
       if (insertVals.length > 0) {
         execPostgres(
           ownershipPg,
@@ -2278,8 +2592,11 @@ async function seedOwnership({ ownershipPg, dryRun }) {
     }
   }
 
+  const aliceSuffix = resAlice.newUser ? ', user=new' : '';
+  const bobSuffix = resBob.newUser ? ', user=new' : '';
+  const backfillLabel = dryRun ? `${missingRefs.length} pending (dry-run)` : `${backfilled}`;
   console.log(
-    `  -> alice seeded=${resAlice.seeded} (uniques=${resAlice.uniquesDrawn}), bob seeded=${resBob.seeded} (uniques=${resBob.uniquesDrawn}), Cards backfilled=${backfilled}`,
+    `  -> alice seeded=${resAlice.seeded} (uniques=${resAlice.uniquesDrawn}${aliceSuffix}), bob seeded=${resBob.seeded} (uniques=${resBob.uniquesDrawn}${bobSuffix}), Cards backfilled=${backfillLabel}`,
   );
 }
 
@@ -2288,27 +2605,47 @@ async function seedOwnership({ ownershipPg, dryRun }) {
 // ---------------------------------------------------------------------------
 
 async function main() {
+  assertSupportedNodeVersion();
   const { only, dryRun } = parseArgs(process.argv.slice(2));
-  const reposDir = resolveReposDir();
-  const websiteRepo = path.join(reposDir, 'alteredcore-website');
+  const websiteRepo = resolveRepoPath('alteredcore-website');
 
   console.log(`Altered Dev Seeder (dryRun=${dryRun}, modules=${[...only].join(',')})`);
 
   const containers = listRunningContainers();
   const ctx = {
-    websiteDb: findContainer(containers, 'altered-website-db-'),
-    decksPg: findContainer(containers, 'altered-decks-pg-'),
-    collectionPg: findContainer(containers, 'altered-collection-pg-'),
-    ownershipPg: findContainer(containers, 'altered-ownership-pg-'),
+    websiteDb: findContainer(containers, 'altered-website-db'),
+    decksPg: findContainer(containers, 'altered-decks-pg'),
+    deckApi: findContainer(containers, 'altered-deckapi', {
+      excludePrefixes: ['altered-deckapi-pg', 'altered-deckapi-db'],
+    }),
+    ownershipPg: findContainer(containers, 'altered-ownership-pg'),
     websiteRepo,
     dryRun,
   };
 
-  if (only.has('events')) await seedEvents(ctx);
-  if (only.has('website')) await seedWebsite(ctx);
-  if (only.has('decks')) await seedDecks(ctx);
-  if (only.has('collection')) await seedCollection(ctx);
-  if (only.has('ownership')) await seedOwnership(ctx);
+  const runners = [
+    ['events', seedEvents],
+    ['website', seedWebsite],
+    ['decks', seedDecks],
+    ['collection', seedCollection],
+    ['ownership', seedOwnership],
+  ];
+
+  const failures = [];
+  for (const [name, fn] of runners) {
+    if (!only.has(name)) continue;
+    try {
+      await fn(ctx);
+    } catch (err) {
+      failures.push(name);
+      console.error(`\n[error:${name}]`, err instanceof Error ? err.message : err);
+    }
+  }
+
+  if (failures.length > 0) {
+    console.error(`\n[failed] Seed finished with errors in module(s): ${failures.join(', ')}`);
+    process.exit(1);
+  }
 
   console.log('\n[done] Seed complete.');
 }
