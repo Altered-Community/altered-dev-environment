@@ -44,17 +44,11 @@ define('ENCRYPTION_KEY', '4f3c2a1b0d9e8f70615243342536271809a1b2c3d4e5f60718293a
 define('SHOW_NEWSLETTER', false);
 define('COLLECTION_MODE', true);
 
-// ─── Debug ────────────────────────────────────────────────────────────────────
-define('API_RESPONSE_DEBUG', true); // local dev: log external API responses
-
 // ─── Privacy ──────────────────────────────────────────────────────────────────
 define('STORE_KC_USER_DATA', true);
 
 // ─── Local auth (ignored while KC_URL is set) ────────────────────────────────
 define('LOCAL_ALLOW_REGISTER', true);
-
-// ─── TinyMCE ─────────────────────────────────────────────────────────────────
-define('TINYMCE_API_KEY', '');
 
 // ─── GitHub App (community feedback form — disabled in dev) ───────────────────
 define('GITHUB_APP_ID',              '');
@@ -92,7 +86,6 @@ define('OWNERSHIP_API_URL', 'http://altered-ownership:8080');
 // Browser-facing ownership app root (the "Digital ownership" redirect link points here).
 define('OWNERSHIP_WEB_URL', 'http://ownership.altered.local.gd:8003');
 define('COLLECTION_API_URL', 'http://altered-collection-api:80');
-define('COLLECTION_USE_API', true);
 
 // CardApi (local card referential): Admin > Referential · Ban lists / Formats / Cards / Lore /
 // Rulings / Releases / Search index. Assumes the "cardapi" service is enabled (container port 8080,
