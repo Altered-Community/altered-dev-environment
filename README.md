@@ -177,9 +177,10 @@ website checkout's own copy. That one file is where the wiring lives:
   (`dev-admin-key`) wire server-side PHP calls for all 7 admin *Referential* pages
   (`cardref-banlists`, `cardref-formats`, `cardref-cards`, `cardref-lore`,
   `cardref-rulings`, `cardref-releases`, `cardref-index`) and `uniquesFrontierFormat()`
-  to the local `altered-cardapi` service. `CARDAPI_PUBLIC_URL` (`https://cardapi.altered.re`)
-  keeps browser-direct SPA reads (`services.cardApi`) off the unresolvable container alias
-  (override to `http://localhost:8008` if your local CardApi allows browser CORS).
+  to the local `altered-cardapi` service. `CARDAPI_PUBLIC_URL` (`http://localhost:8008`)
+  is emitted to the browser via `spaPublicServiceUrl('CARDAPI')` (`CardApi` allows all origins
+  for `GET`/`OPTIONS` when `Cors:AllowOriginRegex` is empty; switch to `https://cardapi.altered.re`
+  if `cardapi` is disabled).
 - **Uniques search** — `UNIQUES_API_URL` (`http://altered-uniques-api:8080`) handles
   server-side PHP batch hydration (`POST /api/v2/search`) inside the container, while
   `UNIQUES_API_PUBLIC_URL` (`http://localhost:8005`) is emitted to the browser via

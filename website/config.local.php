@@ -92,15 +92,15 @@ define('COLLECTION_API_URL', 'http://altered-collection-api:80');
 // dev admin key set by apphost.cs).
 //   CARDAPI_URL:        server-side container alias (never resolvable from the host browser).
 //   CARDAPI_PUBLIC_URL: browser-facing base emitted into SPA bootstrap (`spaPublicServiceUrl('CARDAPI')`).
-//                       Kept on prod because apphost.cs configures no CORS on altered-cardapi:8008
-//                       (matching CARDS_API_URL / CDN_URL); override to 'http://localhost:8008' if
-//                       testing browser reads against a local CardApi that sends CORS headers.
+//                       CardApi allows all origins for GET/OPTIONS when Cors:AllowOriginRegex is empty,
+//                       so the browser can read the local instance at :8008 directly (matching
+//                       UNIQUES_API_PUBLIC_URL); switch to 'https://cardapi.altered.re' if cardapi is disabled.
 define('CARDAPI_URL',        'http://altered-cardapi:8080');
-define('CARDAPI_PUBLIC_URL', 'https://cardapi.altered.re');
+define('CARDAPI_PUBLIC_URL', 'http://localhost:8008');
 define('CARDAPI_ADMIN_KEY',  'dev-admin-key');
 // Optional: point Admin > Uniques format at CardApi's local manifest (mirrors DeckApi in apphost.cs)
 // once altered-cardapi has published .data/cardapi/public/manifest.json. Left commented so the prod
-// S3 fallback remains functional before the first publication (and with cardapi-mock).
+// S3 fallback remains functional before the first publication.
 // define('FORMATS_MANIFEST_URL', 'http://altered-cardapi:8080/storage/public/manifest.json');
 
 // ─── Logging ──────────────────────────────────────────────────────────────────
