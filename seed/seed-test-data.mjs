@@ -5,7 +5,7 @@
  * Populates test data across all 5 modules without deleting existing rows:
  *   - events     : Frontier seasons, event brands + logos, upcoming BGA tournaments JSON
  *   - website    : MariaDB CMS/feature tables (announcements, projects, builders, RSS,
- *                  newsletter, news draft/pinned, deck-contest votes, hidden creatures, favorites)
+ *                  newsletter, news draft/pinned, deck-contest votes, favorites)
  *   - decks      : Legal/draft/private/invalid decks across all formats & factions + upvotes/views
  *                  (synced into DeckApi via `import-legacy` when altered-deckapi is running)
  *   - collection : Physical collection & playsets for alice & bob via collection-api batch
@@ -916,7 +916,7 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
 // ---------------------------------------------------------------------------
 
 async function seedWebsite({ websiteDb, dryRun }) {
-  console.log('\n[website] Seeding MariaDB CMS, features, votes, creatures & favorites...');
+  console.log('\n[website] Seeding MariaDB CMS, features, votes & favorites...');
   if (!websiteDb) {
     console.log('  [skip] altered-website-db container not running.');
     return;
@@ -1002,32 +1002,7 @@ async function seedWebsite({ websiteDb, dryRun }) {
     }
   }
 
-  // 3. Hidden Creatures (in addition to e2e)
-  if (!dryRun) {
-    execMariaDb(
-      websiteDb,
-      `
-      INSERT INTO dev_plugin_hc_creatures (id, name_fr, name_en, image_normal, image_click) VALUES
-        ('seed-marmo', 'Marmo Curieux', 'Curious Marmo', '', ''),
-        ('seed-oddie', 'Oddball Malicieux', 'Mischievous Oddball', '', '')
-      ON DUPLICATE KEY UPDATE name_fr = VALUES(name_fr), name_en = VALUES(name_en);
-
-      INSERT INTO dev_plugin_hc_spots (id, creature_id, pages, rule, code) VALUES
-        ('seed-home-load', 'seed-marmo', 'index home', 'load', 'DEV-MARMO-2026'),
-        ('seed-news-scroll', 'seed-oddie', 'news', 'scroll-end', 'DEV-SCROLL-2026'),
-        ('seed-projects-load', 'seed-marmo', 'projects', 'load', '')
-      ON DUPLICATE KEY UPDATE creature_id = VALUES(creature_id), pages = VALUES(pages), rule = VALUES(rule), code = VALUES(code);
-      `,
-    );
-    if (bobId) {
-      execMariaDb(
-        websiteDb,
-        `INSERT IGNORE INTO dev_plugin_hc_finds (user_id, spot) VALUES (${bobId}, 'seed-home-load');`,
-      );
-    }
-  }
-
-  // 4. Announcements
+  // 3. Announcements
   const existingAnnouncements = new Set(
     queryMariaDbRows(websiteDb, 'SELECT title_en FROM dev_announcements WHERE title_en IS NOT NULL;').map(
       (r) => r.title_en,
@@ -1091,7 +1066,7 @@ async function seedWebsite({ websiteDb, dryRun }) {
     );
   }
 
-  // 5. Project Categories + Projects
+  // 4. Project Categories + Projects
   if (!dryRun) {
     execMariaDb(
       websiteDb,
@@ -1184,7 +1159,7 @@ async function seedWebsite({ websiteDb, dryRun }) {
     );
   }
 
-  // 6. Community Builders
+  // 5. Community Builders
   const existingBuilders = new Set(
     queryMariaDbRows(websiteDb, 'SELECT title FROM dev_community_builders;').map((r) => r.title),
   );
@@ -1231,7 +1206,7 @@ async function seedWebsite({ websiteDb, dryRun }) {
     );
   }
 
-  // 7. RSS Feeds & Cache
+  // 6. RSS Feeds & Cache
   const newsCatRows = queryMariaDbRows(websiteDb, 'SELECT id, slug FROM dev_news_categories ORDER BY id ASC;');
   const firstCatId = newsCatRows[0] ? Number(newsCatRows[0].id) : null;
   const secondCatRow =
@@ -1361,7 +1336,7 @@ async function seedWebsite({ websiteDb, dryRun }) {
     );
   }
 
-  // 8. Newsletter subscribers
+  // 7. Newsletter subscribers
   if (!dryRun) {
     execMariaDb(
       websiteDb,
@@ -1373,7 +1348,7 @@ async function seedWebsite({ websiteDb, dryRun }) {
     );
   }
 
-  // 9. News: 1 pinned published + 1 draft
+  // 8. News: 1 pinned published + 1 draft
   const existingNewsSlugs = new Set(
     queryMariaDbRows(websiteDb, 'SELECT slug FROM dev_news WHERE slug IS NOT NULL;').map((r) => r.slug),
   );
@@ -1423,7 +1398,7 @@ async function seedWebsite({ websiteDb, dryRun }) {
     );
   }
 
-  // 10. Card Favorites (dev_plugin_cac_favorites)
+  // 9. Card Favorites (dev_plugin_cac_favorites)
   // Store full rarity.reference strings ('COMMON'/'RARE'/'EXALTED'/'UNIQUE') and actual card
   // faction codes (R2 cards are out-of-faction rares) so SQL filtering matches the SPA & search API.
   if (!dryRun && aliceId && bobId) {
