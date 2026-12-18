@@ -79,7 +79,10 @@ IResource? cardApiResource = null;
 // Services bga-api talks to, captured for its graph edges (null when off).
 IResource? deckApiResource = null;
 IResource? ownershipResource = null;
+// Container-to-container URL (used by DeckApi to fetch deck-formats.json / manifest.json over the Aspire network)
+// vs. browser-reachable URL (returned by CardApi in admin UI publication links).
 const string CardApiStorageUrl = "http://altered-cardapi:8080/storage/public";
+const string CardApiPublicStorageUrl = "http://cardapi.altered.local.gd:8008/storage/public";
 
 // Postgres major version of every project DB. Aspire 17 defaults to postgres 18, which refuses the data
 // volumes created by earlier versions of this AppHost (postgres 17): keep 17 until the volumes are migrated
@@ -347,7 +350,7 @@ if (Enabled("cardapi"))
         .WithEnvironment("CardsData__Directory", "/data/cardsdata")
         .WithVolume("altered-cardapi-cardsdata", "/data/cardsdata")
         .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
-        .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiStorageUrl)
+        .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
         .WithBindMount(cardApiPublicDir, "/data/public")
         .WithEnvironment("Storage__Buckets__cdn__Directory", "/data/cdn")
         .WithEnvironment("Storage__Buckets__cdn__PublicUrl", "http://localhost:8008/storage/cdn")
