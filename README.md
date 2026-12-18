@@ -173,6 +173,18 @@ website checkout's own copy. That one file is where the wiring lives:
   decks-api, so decks created there still show up. `DECKS_API_MAINTENANCE_KEY` is
   DeckApi's dev maintenance key, so the admin *Uniques format* page notifies it of the
   Frontier season. cards/cdn stay on **prod** (not wired locally yet).
+- **CardApi** — `CARDAPI_URL` (`http://altered-cardapi:8080`) and `CARDAPI_ADMIN_KEY`
+  (`dev-admin-key`) wire server-side PHP calls for all 7 admin *Referential* pages
+  (`cardref-banlists`, `cardref-formats`, `cardref-cards`, `cardref-lore`,
+  `cardref-rulings`, `cardref-releases`, `cardref-index`) and `uniquesFrontierFormat()`
+  to the local `altered-cardapi` service. `CARDAPI_PUBLIC_URL` (`http://localhost:8008`)
+  is emitted to the browser via `spaPublicServiceUrl('CARDAPI')` (`CardApi` allows all origins
+  for `GET`/`OPTIONS` when `Cors:AllowOriginRegex` is empty; switch to `https://cardapi.altered.re`
+  if `cardapi` is disabled).
+- **Uniques search** — `UNIQUES_API_URL` (`http://altered-uniques-api:8080`) handles
+  server-side PHP batch hydration (`POST /api/v2/search`) inside the container, while
+  `UNIQUES_API_PUBLIC_URL` (`http://localhost:8005`) is emitted to the browser via
+  `spaPublicServiceUrl('UNIQUES_API')`.
 - **admins** — like decks, the AppHost runs (in-process, once the DB is ready — no
   separate dashboard resource) an idempotent UPSERT that makes **alice** a website
   admin, keyed on her fixed Keycloak `sub`. Admin access is group-based, so she's
@@ -180,11 +192,10 @@ website checkout's own copy. That one file is where the wiring lives:
   Keycloak login she reaches the admin panel at `/admin`. A real login never resets
   it, and it survives a DB wipe. Add more admins via the seed SQL in `apphost.cs`.
   (The bundled local `admin`/`admin` account still exists for `KC_URL`-less setups.)
-- **plugins** — the website container gets `AC_ACTIVATE_PLUGINS="core-altered-cards reunion-events"`,
-  so `docker/entrypoint.sh` runs `php bin/plugins.php activate` on startup. That mirrors the
-  admin "Activate" action (`is_active=1`, manifest version from `plugin.json`, and running any
-  `sql/install.sql` when `sql_installed_at` is `NULL`). Idempotent, so it survives a DB wipe and
-  repairs older volumes whose plugin SQL had not been marked installed.
+- **plugins (legacy)** — for older pre-SPA website branches, the container still receives
+  `AC_ACTIVATE_PLUGINS="core-altered-cards reunion-events"` so `docker/entrypoint.sh` can run
+  `php bin/plugins.php activate` on startup. Current `alteredcore-website` builds have promoted
+  those into built-in features (`features/`) and ignore `AC_ACTIVATE_PLUGINS` cleanly.
 - **content** — the container gets `AC_STACK_SEED=1` and `AC_STACK_MIRROR=1`, so the repo's
   own entrypoint loads the production **main menu** (`docker/stack/seed.php`) and copies the
   public content of altered.re — news articles, content pages, side menu, footer, and their
@@ -371,9 +382,37 @@ client app locally and let it drive the login.
 `decks-api` also supports `DEV_AUTH_ENABLED=true`: a token with `iss: "dev"` signed
 (HS256) with `APP_SECRET` is accepted, bypassing Keycloak — handy for quick tests.
 
+## Test data seeding
+
+Once the Aspire stack is running, populate rich test data across all services
+(calendar events, website CMS & features, decks, physical collection, digital
+ownership + boosters) without deleting existing data:
+
+```pwsh
+./seed.ps1      # Windows / PowerShell
+./seed.sh       # bash
+```
+
+Requires **Node.js 20+** (zero npm dependencies). Useful options:
+
+- `--only=events,website,decks,collection,ownership` (or `--only events,decks`) — seed only specific modules. In PowerShell, quoting (`./seed.ps1 '--only=events,decks'`) is recommended; `seed.ps1` also re-joins unquoted comma arguments automatically.
+- `--dry-run` — preview what would be inserted without mutating databases or files.
+- `--help` / `-h` — print CLI usage and optional environment overrides (`DECKS_API_URL`, `COLLECTION_API_URL`, `ALTERED_CORE_URL`, `ALTERED_REPOS_DIR`, `WEBSITE_DB_PASSWORD`, `PG_PASSWORD`).
+
+The `decks` module creates fixtures via the local `altered-decks-api` (`:8001`) and,
+when `altered-deckapi` is running, runs `dotnet /app/DeckApi.dll import-legacy` to sync
+decks, upvotes, and `view_count` into `DeckApi` (`:8006`, which `altered-website` reads).
+
+The script is **idempotent**: re-running it skips already-seeded records and
+refreshes dynamic date windows (Frontier seasons, upcoming BGA tournaments, Deck
+Contest Vote window). Note that it merges seeded tournaments into the tracked file
+`alteredcore-website/features/events/data/bga-tournaments.json` (preserving existing
+non-seed entries; revert with `git checkout -- features/events/data/bga-tournaments.json`
+when done testing) and copies brand logos into the git-ignored
+`alteredcore-website/uploads/p_reunion-events/brands/` directory.
+
 ## Adding / removing a service
 
 Set `Services:<name>:Enabled` to `false` in `appsettings.Local.json` to skip a
 service, or add a new resource in `apphost.cs` (clone URL in `repoUrls`). Coming
-next: local cards-api, deckbuilder. `AlteredOwnership` is intentionally not wired
-yet.
+next: local cards-api, deckbuilder.
