@@ -79,7 +79,10 @@ IResource? cardApiResource = null;
 // Services bga-api talks to, captured for its graph edges (null when off).
 IResource? deckApiResource = null;
 IResource? ownershipResource = null;
+// Container-to-container URL (used by DeckApi to fetch deck-formats.json / manifest.json over the Aspire network)
+// vs. browser-reachable URL (returned by CardApi in admin UI publication links).
 const string CardApiStorageUrl = "http://altered-cardapi:8080/storage/public";
+const string CardApiPublicStorageUrl = "http://cardapi.altered.local.gd:8008/storage/public";
 
 // Postgres major version of every project DB. Aspire 17 defaults to postgres 18, which refuses the data
 // volumes created by earlier versions of this AppHost (postgres 17): keep 17 until the volumes are migrated
@@ -311,7 +314,9 @@ if (Enabled("cardapi"))
 {
     var cardApiRepo = Repo("CardApi");
     cardApiPublicDir = Path.Combine(appHostDir, ".data", "cardapi", "public");
+    var cardApiCdnDir = Path.Combine(appHostDir, ".data", "cardapi", "cdn");
     Directory.CreateDirectory(cardApiPublicDir);
+    Directory.CreateDirectory(cardApiCdnDir);
 
     var cardApiPgPassword = builder.AddParameter("altered-cardapi-db-password", "altereddev", secret: true)
         .WithInitialState(Hidden("Parameter"));
@@ -345,16 +350,30 @@ if (Enabled("cardapi"))
         .WithEnvironment("CardsData__Directory", "/data/cardsdata")
         .WithVolume("altered-cardapi-cardsdata", "/data/cardsdata")
         .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
-        .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiStorageUrl)
+        .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
         .WithBindMount(cardApiPublicDir, "/data/public")
+        .WithEnvironment("Storage__Buckets__cdn__Directory", "/data/cdn")
+        .WithEnvironment("Storage__Buckets__cdn__PublicUrl", "http://localhost:8008/storage/cdn")
+        .WithEnvironment("Cdn__Directory", "/data/cdn")
+        .WithEnvironment("Cdn__PublicUrl", "http://localhost:8008/storage/cdn")
+        .WithBindMount(cardApiCdnDir, "/data/cdn")
         // Notified after a formats publication / season switch, and probed for a published pool.
         .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
         .WithEnvironment("DeckApi__MaintenanceKey", "dev-maintenance-key")
         .WithEnvironment("SearchApi__BaseUrl", Enabled("uniques") ? "http://altered-uniques-api:8080" : "")
+        .WithEnvironment("SearchApi__ReloadKey", "dev-reload-key")
         .WaitForCompletion(cardApiSeed)
         .WithHttpHealthCheck("/healthz")
         .WithUrl("http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
         .WithUrl("http://cardapi.altered.local.gd:8008/api/formats", "formats");
+
+    var localIndexerBinDir = Path.Combine(appHostDir, ".data", "bin");
+    if (File.Exists(Path.Combine(localIndexerBinDir, "cli-indexer")))
+    {
+        cardApi.WithBindMount(localIndexerBinDir, "/local-bin", isReadOnly: true)
+            .WithEnvironment("SearchIndex__IndexerPath", "/local-bin/cli-indexer");
+        Console.WriteLine($"[altered] cardapi: using local cli-indexer from {localIndexerBinDir}");
+    }
 
     cardApiPg.WithParentRelationship(cardApi.Resource);
     cardApiSeed.WithParentRelationship(cardApi.Resource);
@@ -825,6 +844,7 @@ if (Enabled("uniques"))
             Console.WriteLine($"[altered] uniques: Uniques:IndexPath '{hostIndexPath}' not found; falling back to {uniquesIndexUrl}.");
         }
     }
+    var cardApiSearchMounted = false;
     if (!usingLocalIndex && cardApiPublicDir is not null
         && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")))
     {
@@ -833,11 +853,25 @@ if (Enabled("uniques"))
             .WithEnvironment("INDEX__PATH", "/cardapi-search/full_index.tar.zst");
         Console.WriteLine("[altered] uniques: using the index built by the local CardApi");
         usingLocalIndex = true;
+        cardApiSearchMounted = true;
     }
     if (!usingLocalIndex)
     {
         uniquesApi.WithEnvironment("INDEX__SOURCE", "http")
             .WithEnvironment("INDEX__HTTP__URL", uniquesIndexUrl);
+    }
+
+    // Fast non-unique overlay from the local CardApi (nonunique.tar.zst + nonunique_version.json):
+    // hot-reloaded via POST /internal/reload and on a 15s polling fallback.
+    if (cardApiPublicDir is not null)
+    {
+        var cardApiSearchDir = Path.Combine(cardApiPublicDir, "search");
+        Directory.CreateDirectory(cardApiSearchDir);
+        if (!cardApiSearchMounted)
+            uniquesApi.WithBindMount(cardApiSearchDir, "/cardapi-search", isReadOnly: true);
+        uniquesApi.WithEnvironment("INDEX__NONUNIQUE__DIR", "/cardapi-search")
+            .WithEnvironment("INDEX__NONUNIQUE__RELOAD_INTERVAL_SECS", "15")
+            .WithEnvironment("INDEX__RELOAD__API_KEY", "dev-reload-key");
     }
 
     // Optional private formats: if Uniques:FormatsDirectory (appsettings.Local.json, not
