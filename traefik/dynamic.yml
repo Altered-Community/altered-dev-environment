@@ -43,7 +43,14 @@ http:
       service: altered-auth
 
     altered-website:
-      rule: "Host(`website.altered.local.gd`) || Host(`search.altered.local.gd`)"
+      rule: "Host(`website.altered.local.gd`) && !PathPrefix(`/internal`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-website
+
+    altered-search:
+      rule: "Host(`search.altered.local.gd`) && (PathPrefix(`/api/v2`) || Path(`/internal/reload`) || Path(`/healthz/live`) || Path(`/healthz/ready`))"
       entryPoints:
         - websecure
       tls: {}

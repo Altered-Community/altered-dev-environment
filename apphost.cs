@@ -969,6 +969,7 @@ if (unifiedWebsiteEnabled)
         .WithEnvironment("SITE_NAME", "AlteredCore")
         .WithEnvironment("SITE_URL", websitePublicUrl)
         .WithEnvironment("FORCE_HTTPS", tlsEnabled ? "true" : "false")
+        .WithEnvironment("TRUSTED_PROXIES", "127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
         // Internal & public upstream service URLs (strict internal-alias vs browser-public split)
         .WithEnvironment("CARDS_API_URL", CardsProdUrl)
         .WithEnvironment("CDN_URL", "https://cdn.alteredcore.org")
@@ -1016,7 +1017,6 @@ if (unifiedWebsiteEnabled)
     if (tlsEnabled)
     {
         website
-            .WithEnvironment("TRUSTED_PROXIES", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
             .WithUrl(websitePublicUrl, "website (https)");
     }
 
@@ -1707,7 +1707,7 @@ static string ExtractSystemCaBundle()
     [
         "dunglas/frankenphp:1-php8.5",
         "php:8.4-cli",
-        "rust:1-bookworm",
+        "rust:1.100-bookworm",
         "mcr.microsoft.com/dotnet/aspnet:11.0",
         "alpine:latest",
     ];
