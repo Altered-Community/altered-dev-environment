@@ -28,8 +28,7 @@ With `Tls:Enabled=true` (the default), every service is routed through **Traefik
 | `altered-decks-api` | https://decks.altered.local.gd | http://localhost:8001 | on | Legacy Symfony/FrankenPHP + Postgres 17.6; admin at `/admin/login` |
 | `altered-collection-api` | https://collection.altered.local.gd | http://localhost:8002 | on | Symfony/API Platform/FrankenPHP + Postgres 17.6; docs at `/api/docs` |
 | `altered-ownership` | https://ownership.altered.local.gd | http://localhost:8003 | on | AlteredOwnership (.NET) + Postgres 17.6 + Redis 7 (`migrations` one-shot) |
-| `altered-uniques-ui` | https://uniques-ui.altered.local.gd | http://localhost:8004 | on | Vite/React demo SPA for `SearchApi` (HMR; `Host: localhost` rewritten by Traefik) |
-| `altered-uniques-api` | https://search.altered.local.gd | http://localhost:8005 | on | `SearchApi` (Rust/Axum in-memory search over cards & formats) |
+| `altered-uniques-ui` | https://uniques-ui.altered.local.gd | http://localhost:8004 | on | Vite/React demo SPA for embedded `SearchApi` (HMR; `Host: localhost` rewritten by Traefik) |
 | `altered-deckapi` | https://deckapi.altered.local.gd | http://localhost:8006 | on | DeckApi (.NET) + Postgres 17.6 (`migrations` one-shot); synced with local `altered-decks-api` |
 | `altered-bga-api` | https://bga-api.altered.local.gd | http://localhost:8007 | on | BGA gateway (.NET) + Postgres 17.6 (`migrations` one-shot) |
 | `altered-cardapi` | https://cardapi.altered.local.gd | http://localhost:8008 | on | CardApi (.NET) + Postgres 17.6 (`migrations` + `seed` one-shots); publishes to S3 |
@@ -41,7 +40,7 @@ With `Tls:Enabled=true` (the default), every service is routed through **Traefik
 | `altered-s3` | https://s3.altered.local.gd | http://localhost:8333 | on (`S3:Enabled`) | SeaweedFS S3 API (`chrislusf/seaweedfs:latest`); seeded by `altered-s3-init` |
 | `altered-s3` (Filer UI) | https://s3-console.altered.local.gd | http://localhost:8888 | on (`S3:Enabled`) | SeaweedFS Filer web UI |
 | `altered-mailpit` | https://mail.altered.local.gd | http://localhost:8025 | on (`Mailpit:Enabled`) | Mailpit SMTP catch-all (`altered-mailpit:1025`) & web inbox |
-| `altered-website` | https://website.altered.local.gd | http://localhost:18181 | on | Plain PHP 8.4/Apache + **MySQL 8.0**; Keycloak SSO via `main-site` |
+| `altered-website` | https://website.altered.local.gd & https://search.altered.local.gd | http://localhost:18181 | on | Unified Rust/Axum + Angular 22 + embedded `SearchApi` + **MySQL 8.0**; Keycloak SSO via `main-site` |
 | `altered-dbgate` | https://dbgate.altered.local.gd | http://localhost:18182 | on | Unified web DB client for all enabled Postgres + MySQL 8.0 databases |
 | cards | https://cards.alteredcore.org | — | **prod** | Legacy `ALTERED_CORE_URL` read by PHP APIs & ownership metadata backfill |
 
@@ -92,9 +91,9 @@ When `Tls:Enabled` is `true` (default in `appsettings.json`), `apphost.cs` gener
   - `altered-cdn-backup` — **private** (CardApi CDN backups).
   - `altered-gameapi-archives` — **private** (GameApi archives).
 - **Seed behavior:** `altered-s3-init` seeds from `.data/cardapi/public` (mounted read-only as `/seed-public`) if present; otherwise it fetches `search/full_index.tar.zst` (+ `version.json`) once from prod Scaleway S3 and seeds an empty `manifest.json` (`[]`) so `SearchApi` boots cleanly without 404s.
-- **SearchApi HTTP mode & hot-reload:** when `S3:Enabled=true` (and no `Uniques:IndexPath` or `Uniques:FormatsDirectory` override is set), `altered-uniques-api` runs with `APP_ENV=s3`, `INDEX__SOURCE=http`, `FORMATS__SOURCE__TYPE=http`, `FORMATS__SOURCE__MANIFEST_URL=http://altered-s3:8333/altered-reunion-formats/manifest.json`, and `FORMATS__RELOAD_INTERVAL_SECS=15`, and does **not** mount `uniques/local.toml`. CardApi publishes new formats and search indexes directly to SeaweedFS, and `SearchApi` hot-reloads them over HTTP (plus `/internal/reload` with `dev-reload-key`) **without restarting the AppHost**.
+- **SearchApi HTTP mode & hot-reload:** when `S3:Enabled=true` (and no `Uniques:IndexPath` or `Uniques:FormatsDirectory` override is set), embedded `SearchApi` inside `altered-website` runs with `INDEX__SOURCE=http`, `INDEX__HTTP__CACHE_DIR=/var/cache/search`, `FORMATS__SOURCE__TYPE=http`, `FORMATS__SOURCE__MANIFEST_URL=http://altered-s3:8333/altered-reunion-formats/manifest.json`, and `FORMATS__RELOAD_INTERVAL_SECS=15`. CardApi publishes new formats and search indexes directly to SeaweedFS, and `altered-website` hot-reloads them over HTTP (plus `POST /internal/reload` with `dev-reload-key`) **without restarting the AppHost**.
 
-Toggle with `"S3": { "Enabled": false }` in `appsettings.Local.json` to fall back to CardApi's local `.data/cardapi/public` directory and disk formats (`uniques/local.toml`).
+Toggle with `"S3": { "Enabled": false }` in `appsettings.Local.json` to fall back to CardApi's local `.data/cardapi/public` directory and disk formats (`FORMATS__SOURCE__TYPE=disk`).
 
 ## Mailpit
 
@@ -120,22 +119,17 @@ Key realm additions (`AlteredAuth/dev/realm-export.json`):
 > docker volume rm altered-auth-pg-data
 > ```
 
-## Website on MySQL 8.0
+## Unified Website + Embedded SearchApi on MySQL 8.0
 
-`altered-website` is plain PHP 8.4 + Apache backed by **`mysql:8.0`** (matching production `AlteredOps`), with `altered-website-db` persisting in a **new volume `altered-website-mysql-data`**. The legacy MariaDB volume (`altered-website-db-data`) is no longer mounted and can be removed manually once you no longer need old data:
+`altered-website` runs the unified **Rust (Axum 0.8 + SQLx) + Angular 22 + embedded `SearchApi`** server on port `8080` (direct HTTP fallback `:18181`, Traefik HTTPS on both `https://website.altered.local.gd` and `https://search.altered.local.gd`), backed by **`mysql:8.0`** (`altered-website-db`, volume `altered-website-mysql-data`).
 
-```sh
-docker volume rm altered-website-db-data
-```
-
-[website/config.local.php](website/config.local.php) is bind-mounted over the checkout copy and reads `AC_*` env vars passed by `apphost.cs` (defaulting to Traefik HTTPS URLs):
-- **`COMMUNITY_CDN_URL`** is hardcoded to the internal address `http://altered-cardapi:8080/storage/cdn` (fixing the old server-side `localhost:8008` bug), while **`COMMUNITY_CDN_PUBLIC_URL`** (`AC_COMMUNITY_CDN_PUBLIC_URL`) serves the browser-facing URL (`https://cardapi.altered.local.gd/storage/cdn`).
-- **`TOURNAMENTS_API_URL`** (`AC_TOURNAMENTS_API_URL`) points to `http://altered-gameapi:8080` (`GameApi`) with key `AC_TOURNAMENTS_API_KEY` (`dev-adjustment-key`).
-- **`FORMATS_MANIFEST_URL`** (`AC_FORMATS_MANIFEST_URL`) points to `http://altered-s3:8333/altered-reunion-formats/manifest.json` when S3 is enabled.
+All settings and internal/public service URLs are passed directly as environment variables from `apphost.cs` (matching `alteredcore-website/backend/server/src/config.rs`, with no `config.local.php` and no `uniques/local.toml`):
+- **`SERVER_ROLES`** defaults to `all` when both `Services:website` and `Services:uniques` are enabled (or `web` / `search` if one is disabled).
+- **`COMMUNITY_CDN_URL`** points internally to `http://altered-cardapi:8080/storage/cdn`, while **`COMMUNITY_CDN_PUBLIC_URL`** serves the browser-facing URL (`https://cardapi.altered.local.gd/storage/cdn`).
+- **`TOURNAMENTS_API_URL`** points to `http://altered-gameapi:8080` (`GameApi`) with key `TOURNAMENTS_API_KEY` (`dev-adjustment-key`).
+- **`FORMATS_MANIFEST_URL`** points to `http://altered-s3:8333/altered-reunion-formats/manifest.json` when S3 is enabled.
 - **`KC_SCOPES`** includes `bga-game-history` for `GameApi` reads.
-- `AC_STACK_SEED=1` and `AC_STACK_MIRROR=1` populate the prod menu and public content from `altered.re` on first boot (refresh via `docker exec <altered-website> php docker/stack/mirror-prod.php --force`).
-
-> **Prod & local Dockerfile parity note:** `AlteredOps/sync-with-servers/services/website/web/` was updated to match local security hardening (`a2enmod rewrite headers`, `ServerTokens Prod`, `ServerSignature Off`, `expose_php = Off`, `session.use_strict_mode = 1`). In `alteredcore-website/`, `docker/php-runtime.ini` now mirrors prod PHP settings (`display_errors = Off`, `display_startup_errors = Off`, `log_errors = On`, `error_reporting = E_ALL`, `expose_php = Off`, `session.use_strict_mode = 1`), and `docker/init-db.sh` auto-detects both `mysql` (`mysql:8.0`) and `mariadb` (`mariadb:10.11`) CLIs and env vars.
+- `AC_STACK_SEED=1` and `AC_STACK_MIRROR=1` populate the prod menu and public content from `altered.re` on first boot (refresh via `docker exec <altered-website> alteredcore-server mirror-prod --force`).
 
 ## .NET Migrations & Production Mode
 
@@ -169,15 +163,15 @@ Disabled by default in `appsettings.json`; enable under `Services:<name>:Enabled
 - `altered-cardapi-seed` imports the latest public CardsData release (`CardApi:SeedTag` pins a tag) on an empty DB and publishes to SeaweedFS (`altered-reunion-formats`). To re-seed from scratch, remove `altered-cardapi-pg-data` and `altered-cardapi-cardsdata`. Admin key: `dev-admin-key` (+ `X-Actor`).
 - `altered-gameapi` (`:8009`) uses Postgres (`gameapi`), archives to SeaweedFS bucket `altered-gameapi-archives`, and falls back to `http://localhost:8007` for `AlteredBgaApi__BaseUrl` if `bga` is disabled (with a console warning). Keys: `dev-adjustment-key`, `dev-gameapi-deckapi-key`, `dev-gameserver-key`, `dev-lobby-key`, `dev-gamesync-key`.
 
-### SearchApi (formerly `uniques-search-api`)
-The repo key in `apphost.cs` and `RepoPaths` has been renamed to **`SearchApi`**, with automatic fallback to `uniques-search-api` (checks `RepoPaths:SearchApi` → `RepoPaths:uniques-search-api` → `<ReposDirectory>/SearchApi` → `<ReposDirectory>/uniques-search-api` → clones `SearchApi`).
+### SearchApi (embedded in `altered-website`)
+The repo key in `apphost.cs` and `RepoPaths` is **`SearchApi`** (with automatic fallback to `uniques-search-api`) and is bind-mounted read-only at `/workspace/SearchApi` inside `altered-website`.
 
 - Index priority order: `Uniques:IndexPath` (local disk) → SeaweedFS `http://altered-s3:8333/altered-reunion-formats/search/full_index.tar.zst` (when `S3:Enabled=true` and no private `FormatsDirectory`) → local `CardApi` HTTP → `Uniques:IndexUrl` / prod Scaleway archive.
-- `uniques/local.toml` is only mounted in disk fallback mode (when `S3:Enabled=false` or `Uniques:FormatsDirectory` is set).
-- To clear the cargo build cache without touching any DB: `docker volume rm altered-uniques-api-target`.
+- HTTP index downloads are cached across restarts in volume `altered-website-search-cache` (`/var/cache/search`).
+- To clear the cargo build cache without touching any DB: `docker volume rm altered-website-cargo-target`.
 
 ### uniques-ui (`demo-ui`)
-Served via Vite dev server (HMR) on `http://localhost:8004` (and proxied at `https://uniques-ui.altered.local.gd`). `VITE_API_BASE_URL` points to `https://search.altered.local.gd` when `Tls:Enabled=true` (or `http://localhost:8005` under HTTP fallback). `node_modules` sits in a `package-lock.json`-hashed volume that auto-refreshes when dependencies change.
+Served via Vite dev server (HMR) on `http://localhost:8004` (and proxied at `https://uniques-ui.altered.local.gd`). `VITE_API_BASE_URL` points to `https://search.altered.local.gd` when `Tls:Enabled=true` (or `http://localhost:18181` under HTTP fallback). `node_modules` sits in a `package-lock.json`-hashed volume that auto-refreshes when dependencies change.
 
 ### dbgate
 `altered-dbgate` (https://dbgate.altered.local.gd / `http://localhost:18182`) pre-seeds connections for every enabled DB: `auth` (Postgres 15), `decks`, `deckapi`, `cardapi`, `bga`, `gameapi`, `collection`, `ownership`, `draft`, `access`, `tumult`, `newsletter`, and `website` (`mysql@dbgate-plugin-mysql`, MySQL 8.0).

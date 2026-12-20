@@ -14,9 +14,7 @@ This repo orchestrates all local Altered repositories via **.NET Aspire 17** (fi
 | `traefik/dynamic.yml` | Traefik v3.6 dynamic TLS/HTTP router, middleware, and service definitions for `*.altered.local.gd`. |
 | `s3/s3.json` | SeaweedFS IAM identities and bucket ACLs (`altered-reunion-formats` public-read; others private). |
 | `s3/init-buckets.sh` | Idempotent POSIX `sh` init (LF): pushes IAM to SeaweedFS Filer `/etc/iam/identity.json`, creates buckets, seeds index/formats. |
-| `website/config.local.php` | Bind-mounted read-only over `alteredcore-website/config.local.php`; reads `AC_*` env vars from `apphost.cs`. |
 | `draft-pg/Dockerfile` | `postgres:17.6` + `postgresql-17-wal2json` for optional `draft` realtime CDC. |
-| `uniques/local.toml` | Disk-mode formats config for `SearchApi` (mounted **only** when `S3:Enabled=false` or `Uniques:FormatsDirectory` is set). |
 | `seed/seed-test-data.mjs` | Idempotent Node 20+ seeder (`events`, `website`, `decks`, `collection`, `ownership`). Wrapped by `seed.ps1` / `seed.sh`. |
 | `trust-ca.ps1` / `trust-ca.sh` | **Manual user-only** OS trust store helpers for `.data/tls/ca.crt`. Never run unattended from an agent. |
 | `.data/` | **Git-ignored** runtime state (`tls/`, `cardapi/public/`, `cardapi/cdn/`, `bin/cli-indexer`). Never commit anything under `.data/`. |
@@ -53,7 +51,6 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 | `collection` | `http://altered-collection-api:80` | `https://collection.altered.local.gd` | `http://localhost:8002` | on |
 | `ownership` | `http://altered-ownership:8080` | `https://ownership.altered.local.gd` | `http://localhost:8003` | on |
 | `uniques-ui` | `http://altered-uniques-ui:8004` | `https://uniques-ui.altered.local.gd` | `http://localhost:8004` | on |
-| `uniques` (`SearchApi`) | `http://altered-uniques-api:8080` | `https://search.altered.local.gd` | `http://localhost:8005` | on |
 | `deckapi` | `http://altered-deckapi:8080` | `https://deckapi.altered.local.gd` | `http://localhost:8006` | on |
 | `bga` | `http://altered-bga-api:8080` | `https://bga-api.altered.local.gd` | `http://localhost:8007` | on |
 | `cardapi` | `http://altered-cardapi:8080` | `https://cardapi.altered.local.gd` | `http://localhost:8008` | on |
@@ -65,13 +62,19 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 | `s3` (SeaweedFS API) | `http://altered-s3:8333` | `https://s3.altered.local.gd` | `http://localhost:8333` | `S3:Enabled` |
 | `s3` (Filer UI) | `http://altered-s3:8888` | `https://s3-console.altered.local.gd` | `http://localhost:8888` | `S3:Enabled` |
 | `mailpit` | `altered-mailpit:1025` (SMTP) | `https://mail.altered.local.gd` | `http://localhost:8025` | `Mailpit:Enabled` |
-| `website` | `http://altered-website:80` | `https://website.altered.local.gd` | `http://localhost:18181` | on |
+| `website` (+ embedded `SearchApi`) | `http://altered-website:8080` | `https://website.altered.local.gd` & `https://search.altered.local.gd` | `http://localhost:18181` | on |
 | `dbgate` | `http://altered-dbgate:3000` | `https://dbgate.altered.local.gd` | `http://localhost:18182` | on |
 
 **Strict internal vs public URL rule:**
-- Server-to-server calls inside Docker **must** use the container alias (`*_URL`, e.g. `COMMUNITY_CDN_URL=http://altered-cardapi:8080/storage/cdn`, `CARDAPI_URL=http://altered-cardapi:8080`, `UNIQUES_API_URL=http://altered-uniques-api:8080`, `DECKS_API_URL=http://altered-deckapi:8080`, `TOURNAMENTS_API_URL=http://altered-gameapi:8080`, `FORMATS_MANIFEST_URL=http://altered-s3:8333/altered-reunion-formats/manifest.json`). Never put `localhost:<port>` in a container-side constant.
+- Server-to-server calls inside Docker **must** use the container alias (`*_URL`, e.g. `COMMUNITY_CDN_URL=http://altered-cardapi:8080/storage/cdn`, `CARDAPI_URL=http://altered-cardapi:8080`, `SearchApi__BaseUrl=http://altered-website:8080`, `UniquesSearch__BaseUrl=http://altered-website:8080`, `DECKS_API_URL=http://altered-deckapi:8080`, `TOURNAMENTS_API_URL=http://altered-gameapi:8080`, `FORMATS_MANIFEST_URL=http://altered-s3:8333/altered-reunion-formats/manifest.json`). Never put `localhost:<port>` in a container-side constant.
 - Browser-facing URLs emitted to SPAs/links **must** use `*_PUBLIC_URL` / `*_WEB_URL` (`https://*.altered.local.gd` under TLS, or `http://localhost:<port>` under HTTP fallback).
 - Exception: `auth.altered.local.gd` (and `s3.altered.local.gd` when needed) are mapped via `--add-host <host>:host-gateway` so containers reach Traefik at the exact same URL as the browser (required for OIDC `iss` matching and S3 SigV4).
+
+**Unified `altered-website` dev container contract (`alteredcore-website/docker/dev/Dockerfile`):**
+- Built from `alteredcore-website/docker/dev/Dockerfile` (Rust + Angular 22 + embedded `SearchApi`, `SERVER_ROLES=all` by default; `web` or `search` if only one of `Services:website` / `Services:uniques` is enabled).
+- Sibling bind mounts: `alteredcore-website` → `/workspace/alteredcore-website` (rw), `SearchApi` → `/workspace/SearchApi` (ro, so `backend/server/Cargo.toml`'s `path = "../../../SearchApi/uniques-http-api"` resolves natively).
+- Persistent volumes: `altered-website-cargo-target` → `/workspace/alteredcore-website/backend/server/target`, `altered-website-frontend-node-modules-<hash>` → `/workspace/alteredcore-website/frontend/node_modules`, `altered-website-search-cache` → `/var/cache/search` (`INDEX__HTTP__CACHE_DIR`).
+- Configured 100% via environment variables matching `alteredcore-website/backend/server/src/config.rs` (no `config.local.php` and no `uniques/local.toml`). Listens on `:8080` (`GET /healthz/live` healthcheck; `GET /healthz/ready` readiness).
 
 ## 4. Local TLS & CA Handling (Critical for Agents)
 
@@ -94,7 +97,7 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 | `carol` | `33333333-3333-3333-3333-333333333333` | `TestPassword1234` | `emailVerified: true`, `carol@example.test`, `pseudo: "carol"`, ungrouped. |
 
 **Keycloak client secrets:**
-- `main-site`: `dev-main-site-secret` (`directAccessGrantsEnabled: true` in local dev for `seed-decks.php`)
+- `main-site`: `dev-main-site-secret` (`directAccessGrantsEnabled: true` in local dev for `seed-decks`)
 - `toxicity-deckbuilder`: `dev-toxicity-deckbuilder-secret`
 - `ownership-frontend`: `preprod-ownership-frontend-secret`
 - `players-readonly-svc`: `dev-players-readonly-svc-secret`
@@ -135,17 +138,17 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
   ./seed.ps1
   ```
   (`seed/seed-test-data.mjs` auto-detects `mysql` then `mariadb` inside `altered-website-db`; set `NODE_EXTRA_CA_CERTS=.data/tls/ca.crt` if overriding URLs to HTTPS.)
-- **Community decks / prod mirror:**
-  - `docker exec <altered-website> php /var/www/html/docker/stack/seed-decks.php`
-  - `docker exec <altered-website> php /var/www/html/docker/stack/mirror-prod.php --force`
+- **Community decks / prod mirror (Rust CLI subcommands inside `altered-website`):**
+  - `docker exec <altered-website> alteredcore-server seed-decks`
+  - `docker exec <altered-website> alteredcore-server mirror-prod --force`
 
 ## 7. Known Pitfalls
 
 1. **SeaweedFS 4.56 IAM:** official MinIO images are gone; we use `chrislusf/seaweedfs:latest`. SeaweedFS 4.56 ignores the static OS `-s3.config=/etc/s3.json` file and watches the Filer's `/etc/iam/` tree instead — `s3/init-buckets.sh` POSTs the policy to `${FILER_URL}/etc/iam/identity.json` (persisted inside `altered-s3-data`). Always verify anonymous GET returns `200` on `altered-reunion-formats/manifest.json` and `403` on `altered-cdn-backup/`.
-2. **`SearchApi` (`uniques`):** repo key is `SearchApi` with legacy fallback to `uniques-search-api`. In SeaweedFS HTTP mode (`APP_ENV=s3`), **do not** bind-mount `uniques/local.toml` (it sets disk mode and leaves stale `path` keys alongside `FORMATS__SOURCE__TYPE=http`).
+2. **Embedded `SearchApi` (`uniques`):** repo key is `SearchApi` with legacy fallback to `uniques-search-api`, bind-mounted read-only at `/workspace/SearchApi` inside `altered-website`. Formats and index sources are configured purely via `INDEX__*` / `FORMATS__*` env vars (no `uniques/local.toml`), with HTTP index downloads cached across restarts in `altered-website-search-cache` (`/var/cache/search`).
 3. **Disabled `bga` in `appsettings.Local.json`:** `GameApi` and `AlteredOwnership` throw on startup if `AlteredBgaApi__BaseUrl` or `ExternalHosts__BgaApiBase` is empty. Keep a non-empty fallback (`http://localhost:8007`) when `bga` is disabled.
 4. **`.NET` repos on Windows need `.dockerignore`:** without excluding `**/bin/` and `**/obj/`, `COPY src/ src/` overwrites Linux `dotnet restore` assets with Windows `obj/project.assets.json` (`NETSDK1064`).
-5. **Cold-start race on `seed-decks.php`:** `altered-website` only waits on `altered-website-db`, so its first entrypoint run may log `[seed-decks] no token for bob (HTTP 502)` before `altered-auth` is ready. Re-running once `auth` and `deckapi` are healthy succeeds (`exit 0`).
+5. **Cold-start race on `seed-decks`:** `altered-website` only waits on `altered-website-db`, so its first entrypoint run may log a token error for `bob` before `altered-auth` is ready. Re-running `alteredcore-server seed-decks` once `auth` and `deckapi` are healthy succeeds (`exit 0`).
 6. **Optional services (`draft`, `access`, `tumult`, `newsletter`):** default `false` in `appsettings.json`. When `draft` is enabled, `alteredDraftUrl` automatically switches from `http://host.docker.internal:8080` to `http://altered-draft:8080`. `access` runs `--read-only`, `--cap-drop=ALL`, `no-new-privileges`. `tumult` enforces `BETA_ROLE=tumult-beta`.
 
 ## 8. Verification Checklist Before Opening a PR
