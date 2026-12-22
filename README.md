@@ -1,15 +1,8 @@
 # altered-dev-environment
 
-Local orchestrator for the Altered community projects, wired together, built on
-**.NET Aspire**. It clones the repos it needs (or reuses your local checkouts),
-launches them, and gives you a single dashboard with logs and per-service
-start/stop.
+Local orchestrator for the Altered community projects, wired together for **production parity**, built on **.NET Aspire**. It clones the repos it needs (or reuses your local checkouts), launches them behind Traefik HTTPS with local wildcard TLS, and gives you a single dashboard with logs and per-service start/stop.
 
-The clones are **normal, full clones** (every branch, full history), so you can switch
-branches, pull and open PRs straight from them. Checkouts made by older versions of this
-repo (shallow `--depth 1`, so a single branch) are converted automatically on the next
-start: the AppHost widens their fetch refspec to all branches and runs
-`git fetch --unshallow` once. Repos you cloned yourself are left untouched.
+The clones are **normal, full clones** (every branch, full history), so you can switch branches, pull and open PRs straight from them. Checkouts made by older versions of this repo (shallow `--depth 1`) are converted automatically on the next start: the AppHost widens their fetch refspec to all branches and runs `git fetch --unshallow` once. Repos you cloned yourself are left untouched.
 
 ## Run
 
@@ -18,401 +11,205 @@ start: the AppHost widens their fetch refspec to all branches and runs
 ./run.sh       # bash
 ```
 
-The scripts check the prerequisites — **.NET 10 SDK**, **Aspire CLI**, **Docker** —
-and offer to install any that are missing (you confirm each one). If you already
-have everything, you can also just `aspire run`.
+The scripts check the prerequisites — **.NET 10 SDK**, **Aspire CLI**, **Docker** (and warn if **git** is missing for cloning) — and offer to install missing ones (you confirm each one). If you already have everything, you can also just run `aspire run`.
 
-The AppHost is on **Aspire 17**: a file-based `apphost.cs` referencing `Aspire.Hosting.AppHost` (the old
-`Aspire.AppHost.Sdk` is obsolete), so the dashboard and the orchestrator come from the **Aspire CLI 17**
-(`aspire update --self`, or `dotnet tool update -g aspire.cli`). `aspire start` runs it in the background and
-`aspire stop` shuts it down cleanly, containers included (killing the process leaves them running).
-Every Postgres is pinned to **17.6**: Aspire 17 defaults to postgres 18, which refuses the existing data volumes.
+The AppHost is on **Aspire 17**: a file-based `apphost.cs` referencing `Aspire.Hosting.AppHost`, driven by the **Aspire CLI 17** (`aspire update --self`, or `dotnet tool update -g aspire.cli`). `aspire start` runs it in the background and `aspire stop` shuts it down cleanly, containers included (killing the process leaves them running). Project Postgres instances default to **17.6** (except Keycloak on **Postgres 15**, matching prod, and Listmonk on `17-alpine`).
 
-The first run builds the Keycloak (custom) and decks-api images and installs the
-PHP dependencies into a volume — it takes a few minutes. Later runs are fast.
-The Aspire dashboard opens in your browser automatically once it's ready (the URL
-is also printed in the console).
+The first run builds the service images and installs PHP/Node/Cargo dependencies into named volumes — it takes a few minutes. Later runs are fast. The Aspire dashboard opens in your browser automatically once it is ready (the URL is also printed in the console).
 
-## What runs (milestone 1)
+## Services
 
-| Service     | URL (browser)                     | Source | Notes |
-|-------------|-----------------------------------|--------|-------|
-| `altered-auth`      | http://auth.altered.local.gd:18080    | local  | Keycloak, realm `players`, admin `admin`/`admin` |
-| `altered-decks-api` | http://decks.altered.local.gd:8001 (or http://localhost:8001) | local | Symfony/FrankenPHP + Postgres; admin at `/admin/login` |
-| `altered-deckapi` | http://deckapi.altered.local.gd:8006 (or http://localhost:8006) | local | DeckApi (C#/.NET 10) + Postgres: the decks API altered-draft uses in prod; synced with the local `altered-decks-api` |
-| `altered-cardapi` | http://cardapi.altered.local.gd:8008 (or http://localhost:8008) | local | CardApi (C#/.NET 11) + Postgres: card referential, formats and ban lists, Frontier pools, Deckfmt, search index builds. Seeded from the latest CardsData release; no GitHub, no object storage |
-| `altered-bga-api` | http://localhost:8007 | local | The gateway Board Game Arena calls (C#) + Postgres (EF migrations image runs first); decks from DeckApi |
-| `altered-collection-api` | http://collection.altered.local.gd:8002 (or http://localhost:8002) | local | Symfony/API Platform/FrankenPHP + Postgres; docs at `/api/docs` |
-| `altered-website`   | http://website.altered.local.gd:18181 (or http://localhost:18181) | local | Plain PHP/Apache + MariaDB; Keycloak SSO via the `main-site` client |
-| `altered-uniques-api` | http://uniques.altered.local.gd:8005 (or http://localhost:8005) | local | Rust in-memory search over **Unique** cards (`/api/v2/*`); no DB/auth. Standalone — NOT the prod cards API |
-| `altered-uniques-ui` | http://localhost:8004             | local | Vite/React demo SPA for the uniques API (Vite dev server, HMR; browser → API direct) |
-| `altered-dbgate`    | http://localhost:18182            | local | One web DB client for **all** project DBs (decks + collection Postgres, website MariaDB) |
-| cards               | https://cards.alteredcore.org     | **prod** | decks (and the website) read cards from prod |
+With `Tls:Enabled=true` (the default), every service is routed through **Traefik** on `https://*.altered.local.gd` (port `443`, HTTP `:80` redirects to HTTPS). Direct HTTP ports stay exposed as a fallback and for `Tls:Enabled=false`.
 
-`*.local.gd` is public DNS that resolves to `127.0.0.1`, so the browser reaches
-Keycloak with **no hosts-file edit**. `*.dev.localhost` resolves to `127.0.0.1` in
-every modern browser too (RFC 6761).
+| Service | HTTPS (Traefik) | Direct HTTP fallback | Default | Notes |
+|---------|-----------------|----------------------|---------|-------|
+| `altered-traefik` | https://traefik.altered.local.gd/dashboard/ | `:80` (redirects to `:443`) | on (`Tls:Enabled`) | Traefik v3.6 reverse proxy with local wildcard TLS |
+| `altered-auth` | https://auth.altered.local.gd | http://auth.altered.local.gd:18080 | on | Keycloak (`start --optimized --import-realm`) + Postgres 15; realm `players`, admin `admin`/`admin` |
+| `altered-decks-api` | https://decks.altered.local.gd | http://localhost:8001 | on | Legacy Symfony/FrankenPHP + Postgres 17.6; admin at `/admin/login` |
+| `altered-collection-api` | https://collection.altered.local.gd | http://localhost:8002 | on | Symfony/API Platform/FrankenPHP + Postgres 17.6; docs at `/api/docs` |
+| `altered-ownership` | https://ownership.altered.local.gd | http://localhost:8003 | on | AlteredOwnership (.NET) + Postgres 17.6 + Redis 7 (`migrations` one-shot) |
+| `altered-uniques-ui` | https://uniques-ui.altered.local.gd | http://localhost:8004 | on | Vite/React demo SPA for `SearchApi` (HMR; `Host: localhost` rewritten by Traefik) |
+| `altered-uniques-api` | https://search.altered.local.gd | http://localhost:8005 | on | `SearchApi` (Rust/Axum in-memory search over cards & formats) |
+| `altered-deckapi` | https://deckapi.altered.local.gd | http://localhost:8006 | on | DeckApi (.NET) + Postgres 17.6 (`migrations` one-shot); synced with local `altered-decks-api` |
+| `altered-bga-api` | https://bga-api.altered.local.gd | http://localhost:8007 | on | BGA gateway (.NET) + Postgres 17.6 (`migrations` one-shot) |
+| `altered-cardapi` | https://cardapi.altered.local.gd | http://localhost:8008 | on | CardApi (.NET) + Postgres 17.6 (`migrations` + `seed` one-shots); publishes to S3 |
+| `altered-gameapi` | https://gameapi.altered.local.gd | http://localhost:8009 | on | GameApi (.NET) + Postgres 17.6 (`migrations` one-shot); tournament/history API & S3 archives |
+| `altered-draft` | https://draft.altered.local.gd | http://localhost:8010 | off | Optional: altered-draft + Postgres (`wal_level=logical`) + `supabase/realtime` (`/realtime`) |
+| `altered-access` | https://access.altered.local.gd | http://localhost:8011 | off | Optional: AlteredAccess (.NET, read-only root FS) + Postgres 17.6 |
+| `altered-tumult-client` | https://tumult.altered.local.gd | http://localhost:8012 | off | Optional: TumultEngine (`client` + `lobby` + `engine`) + Postgres 17.6 |
+| `altered-newsletter` | https://newsletter.altered.local.gd | http://localhost:8013 | off | Optional: Listmonk v6.2.0 + Postgres `17-alpine` + `db-setup` (+ optional `kc-sync`) |
+| `altered-s3` | https://s3.altered.local.gd | http://localhost:8333 | on (`S3:Enabled`) | SeaweedFS S3 API (`chrislusf/seaweedfs:latest`); seeded by `altered-s3-init` |
+| `altered-s3` (Filer UI) | https://s3-console.altered.local.gd | http://localhost:8888 | on (`S3:Enabled`) | SeaweedFS Filer web UI |
+| `altered-mailpit` | https://mail.altered.local.gd | http://localhost:8025 | on (`Mailpit:Enabled`) | Mailpit SMTP catch-all (`altered-mailpit:1025`) & web inbox |
+| `altered-website` | https://website.altered.local.gd | http://localhost:18181 | on | Plain PHP 8.4/Apache + **MySQL 8.0**; Keycloak SSO via `main-site` |
+| `altered-dbgate` | https://dbgate.altered.local.gd | http://localhost:18182 | on | Unified web DB client for all enabled Postgres + MySQL 8.0 databases |
+| cards | https://cards.alteredcore.org | — | **prod** | Legacy `ALTERED_CORE_URL` read by PHP APIs & ownership metadata backfill |
+
+`*.local.gd` is public DNS that resolves to `127.0.0.1`, so browsers reach every local subdomain with **no hosts-file edit**.
 
 ### Test users (realm `players`)
 
-`alice` / `bob`, password `TestPassword1234`, each with a fixed Keycloak id
-(`sub`) and a `pseudo` attribute. Defined in `AlteredAuth/dev/clean.js`.
+`alice`, `bob`, and `carol` — password `TestPassword1234`, all with `emailVerified: true` and fixed Keycloak IDs (`sub`):
 
-### decks data & admins
+- `alice` (`11111111-1111-1111-1111-111111111111`): in `/board` (holds `access-board`, `tumult-beta`, `ownership-rewards`, `ownership-rewards-preprod`); auto-seeded as admin in `decks`, `deckapi`, `ownership`, and `website`.
+- `bob` (`22222222-2222-2222-2222-222222222222`): regular player (ungrouped, useful for testing permission/beta gates).
+- `carol` (`33333333-3333-3333-3333-333333333333`): regular player (`carol@example.test`, `pseudo: "carol"`, ungrouped).
 
-The decks Postgres is kept in a named volume (`altered-decks-pg-data`), so the DB
-**survives restarts**. On every start the AppHost runs (in-process, once decks-api
-is ready — no separate dashboard resource) an idempotent UPSERT that makes **alice**
-a decks admin (keyed on her fixed Keycloak id), so even after wiping the DB you come
-back to a known state. Because
-the id is fixed, that row *is* the same user alice logs in as via Keycloak — so the
-decks `/admin` UI (http://localhost:8001/admin/login) accepts her. Add more admins
-by adding rows to the seed SQL in `apphost.cs` (e.g. bob = `2222…`).
+Defined in `AlteredAuth/dev/clean.js` and exported to `AlteredAuth/dev/realm-export.json`.
 
-### decks ↔ altered-draft (sealed pools)
+## Local TLS & Traefik
 
-decks-api validates **sealed** decks against the player's pool, which it fetches from
-[altered-draft](https://github.com/Altered-Re-Union/altered-draft) (`GET /api/tournament-pool-by-deck`,
-forwarding the caller's token). altered-draft is not an Aspire resource: run it on the host
-with its own `make dev` (API on `:8080`). The AppHost points decks-api's `ALTERED_DRAFT_URL`
-at `http://host.docker.internal:8080` by default; override it with `AlteredDraftUrl` in
-`appsettings.Local.json`.
+When `Tls:Enabled` is `true` (default in `appsettings.json`), `apphost.cs` generates a local CA and wildcard certificate in **pure C#** (`ECDsa` P-256 + `CertificateRequest` — no `mkcert` or `openssl` required) under the git-ignored `.data/tls/` directory:
 
-If altered-draft isn't running, nothing breaks: decks-api just can't verify the pool, so
-sealed decks report *"Could not verify your sealed pool"* and stay invalid — every other
-format is unaffected. (Without this setting decks-api would call the **prod** altered-draft
-with a local-realm token, which is always rejected — same result.)
+- `ca.crt` / `ca.key` — `CN=Altered Local Dev CA` (10 years).
+- `wildcard.crt` / `wildcard.key` — leaf cert for `*.altered.local.gd`, `altered.local.gd`, `localhost`, `*.dev.localhost`, and `127.0.0.1` (825 days, auto-renewed if expiring within 30 days).
+- `ca-bundle.crt` — standard public CA bundle (extracted from a local base image, falling back to `alpine:latest`) **with `ca.crt` appended**, so containers trust both local `*.altered.local.gd` HTTPS and external hosts (GitHub, Scaleway, `cards.alteredcore.org`).
 
-### deckapi (DeckApi)
+**Trust the CA on your machine (optional, one-time, manual):** the AppHost never modifies your OS trust store automatically. Run the helper yourself after the first start:
 
-`altered-deckapi` is [Altered-Re-Union/DeckApi](https://github.com/Altered-Re-Union/DeckApi), the C# replacement
-of the PHP decks-api (same routes and JSON shapes). It is built from the repo's `build/Dockerfile` (`app` stage,
-compiled: restart the resource to pick up a code change) and runs in `Development`, so it applies its EF
-migrations on startup and accepts plain-HTTP Keycloak metadata. Its Postgres keeps its data in the
-`altered-deckapi-pg-data` volume and shows up in DbGate as `deckapi`.
-
-- **Auth**: the local realm. Tokens need the `read-decks` / `write-deck` scopes (as in prod); the realm gives
-  them to every client as default optional scopes, so a client just has to request them.
-- **Cards**: the prod uniques-search-api (`https://search.altered.re`, public). DeckApi loads its catalog at boot
-  and the local `uniques` service needs a slow first cargo build, so it is not the default. Override with
-  `"DeckApi": { "UniquesSearchUrl": "http://altered-uniques-api:8080" }` in `appsettings.Local.json`.
-- **Sync with the old API**: when `decks` is enabled, DeckApi replays its writes on the **local** PHP decks-api
-  and pulls the decks created or changed there on each listing, exactly like prod does with
-  decks.alteredcore.org. Both validate the same local tokens (DeckApi forwards the caller's bearer). Disable
-  `decks` and the sync is off.
-- **Sealed pools**: altered-draft on the host, same `AlteredDraftUrl` as decks-api.
-- **Admin**: alice is upserted as a DeckApi admin (`GET /api/admin/*`) on every start.
-- **Keys**: maintenance endpoints take `X-Api-Key: dev-maintenance-key`, altered-bga-api's read-any-deck key is `dev-bga-key`.
-
-### cardapi (CardApi)
-
-`altered-cardapi` is [Altered-Re-Union/CardApi](https://github.com/Altered-Re-Union/CardApi), the referential of
-every card and of what decks are checked against. Built from the repo's `build/Dockerfile` (`app` stage, compiled:
-restart the resource to rebuild; the first build also compiles uniques-search-api's `cli-indexer`). In prod it
-pushes its releases to the CardsData repo and publishes to an object storage bucket; here both are local directories:
-
-- **Seed**: `altered-cardapi-seed` (same image, one shot) runs `import-cardsdata --release --if-empty`: on an empty
-  DB it clones the **latest CardsData release** (public repo, highest `vN` tag, ~1.5 minute with the import), loads
-  cards, formats and pools, records the release (the next local one is `v{N+1}`) and copies it into the
-  `altered-cardapi-cardsdata` volume. CardApi starts once it is done; on later starts the seed exits at once.
-  `"CardApi": { "SeedTag": "v3" }` pins a release. To start over, remove the `altered-cardapi-pg-data` and
-  `altered-cardapi-cardsdata` volumes.
-- **Releases** (`POST /api/admin/releases`): written to the `altered-cardapi-cardsdata` volume (latest release only),
-  never pushed.
-- **Public bucket**: the git-ignored host directory `.data/cardapi/public`, served by CardApi at
-  `http://altered-cardapi:8080/storage/public/` (formats `manifest.json` and pools, `deck-formats.json`, `deckfmt/`,
-  `search/full_index.tar.zst`). Its consumers keep their prod code paths:
-  - DeckApi reads `deck-formats.json` (`Formats:ConfigUrl`) and `manifest.json` (`Formats:ManifestUrl`) from it, and
-    CardApi calls DeckApi's reload / season endpoints (`dev-maintenance-key`). The seed publishes the release's rules
-    and pools; DeckApi, which does not wait for CardApi, picks them up within 30 s (`Formats:ConfigRefreshSeconds`).
-  - The uniques API loads the index CardApi built (`POST /api/admin/search-index`) and the pools it published, when
-    there are some: the AppHost checks the directory **at start**, so restart the AppHost after the first index build
-    or pool publication. Before that: the prod index and the repo's formats, as before. `Uniques:IndexPath`,
-    `Uniques:IndexUrl` and `Uniques:FormatsDirectory` still win.
-- **Admin**: `X-Api-Key: dev-admin-key`, plus `X-Actor: <name>` on writes.
-- **Checkout**: `"RepoPaths": { "CardApi": "C:/…/CardApi" }` in `appsettings.Local.json` when it is not in
-  `ReposDirectory` (works for any repo).
-
-### bga (altered-bga-api)
-
-`altered-bga-api` is the gateway Board Game Arena calls. Built from the repo's `build/Dockerfile` (`app` stage); its
-schema is applied first by the `migrations` stage, run as the one-shot `altered-bga-migrations`. Its Postgres keeps
-its data in the `altered-bga-pg-data` volume and shows up in DbGate as `bga`.
-
-- **Decks**: `/api/bga/decks`, `/api/bga/decks/{id}` and `/api/bga/cards/{ref}` come from DeckApi, with format
-  inclusion (standard ⊃ frontier ⊃ nuc, singleton ⊃ singleton_nuc, sandbox ⊃ all but test), reading any deck with
-  DeckApi's dev Bga key (`dev-bga-key`). Everything else is forwarded to DeckApi (the local PHP decks-api, or prod,
-  when DeckApi is off).
-- **Cards**: the local uniques API when it runs, otherwise `Bga:UniquesSearchUrl` (default: prod).
-- **Alt arts**: AlteredOwnership (deck choices pinned, ownership checked). **Sealed**: altered-draft on the host.
-- Call it with a player's token: `curl -H "Authorization: Bearer <token>" "http://localhost:8007/api/bga/decks?eventFormat=STANDARD"`.
-
-### website
-
-`altered-website` is plain PHP 8.4 + Apache with its own MariaDB — no framework, no
-build step. Its image is built from the `Dockerfile` of your website checkout, so the
-PHP version follows the branch checked out there (8.4.27 since the PHP 8.4 migration). The site reads plain `define()` constants from `config.local.php` (it
-has no env-var support), so the dev-environment **owns** that file: a dev copy lives
-at [website/config.local.php](website/config.local.php) and is bind-mounted over the
-website checkout's own copy. That one file is where the wiring lives:
-
-- **Database** — a MariaDB container (the typed Aspire MySQL integration pointed at
-  the `mariadb:10.11` image, so we get a readiness health check + phpMyAdmin). The
-  official image creates the `alteredcore` user+db and runs the repo's
-  `docker/init-db.sh` (schema + migrations, prefix `dev_`) on **first init**; data
-  persists in the `altered-website-db-data` volume. To re-seed, remove that volume.
-- **Auth** — wired to the local Keycloak via the **`main-site`** client (seeded by
-  `AlteredAuth/dev/clean.js` with a dev secret + the local redirect/logout URIs).
-  The alice/bob test users log in here too. The site does the auth-code/token
-  exchange server-side, so its container gets the same `auth.altered.local.gd`
-  host-gateway override as decks.
-- **decks** — `DECKS_API_URL` points at the **local DeckApi** (`altered-deckapi:8080`)
-  over the Aspire network (server-side calls only), like prod. The site forwards the
-  user's Keycloak access token (it requests the `read-decks` / `write-deck` scopes),
-  which DeckApi validates against the same realm. DeckApi syncs with the local PHP
-  decks-api, so decks created there still show up. `DECKS_API_MAINTENANCE_KEY` is
-  DeckApi's dev maintenance key, so the admin *Uniques format* page notifies it of the
-  Frontier season. cards/cdn stay on **prod** (not wired locally yet).
-- **CardApi** — `CARDAPI_URL` (`http://altered-cardapi:8080`) and `CARDAPI_ADMIN_KEY`
-  (`dev-admin-key`) wire server-side PHP calls for all 7 admin *Referential* pages
-  (`cardref-banlists`, `cardref-formats`, `cardref-cards`, `cardref-lore`,
-  `cardref-rulings`, `cardref-releases`, `cardref-index`) and `uniquesFrontierFormat()`
-  to the local `altered-cardapi` service. `CARDAPI_PUBLIC_URL` (`http://localhost:8008`)
-  is emitted to the browser via `spaPublicServiceUrl('CARDAPI')` (`CardApi` allows all origins
-  for `GET`/`OPTIONS` when `Cors:AllowOriginRegex` is empty; switch to `https://cardapi.altered.re`
-  if `cardapi` is disabled).
-- **Uniques search** — `UNIQUES_API_URL` (`http://altered-uniques-api:8080`) handles
-  server-side PHP batch hydration (`POST /api/v2/search`) inside the container, while
-  `UNIQUES_API_PUBLIC_URL` (`http://localhost:8005`) is emitted to the browser via
-  `spaPublicServiceUrl('UNIQUES_API')`.
-- **admins** — like decks, the AppHost runs (in-process, once the DB is ready — no
-  separate dashboard resource) an idempotent UPSERT that makes **alice** a website
-  admin, keyed on her fixed Keycloak `sub`. Admin access is group-based, so she's
-  put in the seeded **Admin** group (id 1, all perms) with `is_admin` set; after a
-  Keycloak login she reaches the admin panel at `/admin`. A real login never resets
-  it, and it survives a DB wipe. Add more admins via the seed SQL in `apphost.cs`.
-  (The bundled local `admin`/`admin` account still exists for `KC_URL`-less setups.)
-- **plugins (legacy)** — for older pre-SPA website branches, the container still receives
-  `AC_ACTIVATE_PLUGINS="core-altered-cards reunion-events"` so `docker/entrypoint.sh` can run
-  `php bin/plugins.php activate` on startup. Current `alteredcore-website` builds have promoted
-  those into built-in features (`features/`) and ignore `AC_ACTIVATE_PLUGINS` cleanly.
-- **content** — the container gets `AC_STACK_SEED=1` and `AC_STACK_MIRROR=1`, so the repo's
-  own entrypoint loads the production **main menu** (`docker/stack/seed.php`) and copies the
-  public content of altered.re — news articles, content pages, side menu, footer, and their
-  images into the git-ignored `uploads/` (`docker/stack/mirror-prod.php`). Each runs once
-  per version (tracked in the settings table), so a fresh DB volume re-triggers them. To
-  refresh the copy: `docker exec <altered-website container> php docker/stack/mirror-prod.php --force`
-  (add `--source=https://website-preprod.altered.re` for preprod). Users, plugin data and
-  anything behind a login are not copied.
-
-Browse the website's MariaDB (and every other project DB) with **DbGate** — see
-below.
-
-> Editing the realm seed (a new client, changed URIs) means re-running
-> `node dev/clean.js` in `AlteredAuth` and restarting the `altered-auth` resource so
-> it re-imports (its H2 store is ephemeral, so a restart picks up the new export).
-
-### collection-api
-
-`altered-collection-api` is a Symfony / API Platform service on FrankenPHP with its
-own Postgres — the same shape as decks-api. Its auth is simpler than the others: the
-`KeycloakJwtDecoder` validates a bearer token **only against the realm JWKS**
-(signature), with no client secret, audience, or issuer check, so it accepts any
-token the local realm signs — including the one the website forwards. It reads cards
-from **prod** (`ALTERED_CORE_URL`) and supports the `DEV_AUTH_ENABLED` HS256 dev
-token like decks.
-
-The upstream repo ships **no Dockerfile** (it's meant to run under the Symfony CLI),
-so the FrankenPHP scaffolding lives here in [collection/](collection/) — the standard
-`dunglas/symfony-docker` template, tuned for `pdo_pgsql`. The AppHost builds its
-`frankenphp_dev` target with that folder as the build context and bind-mounts the
-collection-api source at `/app`, leaving the upstream repo untouched. Migrations run
-on start (entrypoint); the DB persists in the `altered-collection-pg-data` volume.
-
-The local **website** points its `COLLECTION_API_URL` at this service (over the
-Aspire network), so the collection features use it — though the DB starts empty.
-
-### uniques (uniques-search-api)
-
-`altered-uniques-api` is [Altered-Re-Union/uniques-search-api](https://github.com/Altered-Re-Union/uniques-search-api)
-(the Altered-Re-Union fork of [Taum/rust-cards-api](https://github.com/Taum/rust-cards-api)),
-a Rust in-memory search engine over the Altered **Unique** cards. It is **not** the
-prod cards API: it has its own contract (`/api/v2/cards`, `/api/v2/card/{reference}`,
-`/api/v2/effects`) and only covers Unique characters, so it does **not** replace the
-`cards.alteredcore.org` source the other services read. It runs standalone for now —
-nothing else is wired to it yet (future consumers reach it at
-`http://altered-uniques-api:8080` over the Aspire network).
-
-It's the simplest service in the stack — no database, no Keycloak, no seed, nothing
-in DbGate. Two things to know:
-
-- **Build** — the repo's root Dockerfile is prod-only (a multi-stage Cloud Run build
-  that bakes the binary), so the repo ships a separate dev image at
-  `docker/dev/Dockerfile`: a thin `rust:1.86` image. The AppHost points the `uniques`
-  resource at that Dockerfile, bind-mounts the repo source at `/app`, runs
-  `cargo run -p uniques-http-api --release` directly (it bypasses the image's entrypoint,
-  which only pre-downloads the old GCS index), and keeps the cargo build cache in the
-  `altered-uniques-api-target` volume (first build is slow, like decks; later starts
-  are fast).
-- **Index** — the **same archive prod serves**:
-  `https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst`
-  (~77 MB, uniques + non-uniques). The server fetches it itself over HTTPS at every
-  start (`INDEX__SOURCE=http`, no credentials, nothing cached on disk), so the local
-  search always runs on the current prod data. Overrides, in `appsettings.Local.json`:
-  - `Uniques:IndexPath` — a **local** index: a `.tar.zst` archive or an index directory
-    (e.g. `build/full_index/ALL_SETS` from `cli-indexer`), absolute or relative to the
-    uniques-search-api checkout. Bind-mounted read-only and loaded from disk; wins over
-    the URL. If the path doesn't exist, the AppHost warns and falls back to the URL.
-  - `Uniques:IndexUrl` — another public archive URL instead of the prod one.
-
-  No hot-reload of the index: restart the resource to pick up a new archive.
-
-Config is driven by env + the app's own `default.toml` (`PORT` and `INDEX__*` overrides)
-— its per-environment toml files are optional, so no config file is bind-mounted.
-
-**Formats.** A "format" (e.g. `frontier`, `living-legend`) is a curated card subset — a
-JSON allowlist (`included_refs`) or denylist (`excluded_sets` / `excluded_refs`) of card
-references, loaded from a `formats/` dir (`manifest.json` + one file per format) and
-compiled against the index. Two dev formats ship in the upstream repo's `formats/`:
-**`frontier`** (50 random cards per faction, include) and **`living-legend`** (exclude the
-CORE/COREKS sets + 10 random cards per faction). The dev-env enables them via a
-bind-mounted [`uniques/local.toml`](uniques/local.toml) (`[formats]` source `/app/formats`)
-with **hot-reload** polling (5 s). Query `?format=frontier` / `?format=living-legend`; an
-unknown id → `400 unknown format`, a format that fails to load → `500` (check the logs).
-
-**Private formats.** To use confidential format lists without committing them, set
-`Uniques:FormatsDirectory` in the non-committed `appsettings.Local.json` to a directory
-outside any repo containing `manifest.json` + the format files. The AppHost bind-mounts it
-read-only over `/app/formats` in the container (the checkout's `formats/` is untouched).
-It replaces the repo's formats entirely, so include every format you want (e.g.
-`living-legend`). Unset = the repo's committed formats.
-
-**Hot-reload note:** the poller compares the manifest's per-id `version`, so to pick up an
-edit you must bump `version` in BOTH the format file and its `manifest.json` row.
-
-To rebuild this service from scratch — **without touching any project DB** — wipe its
-cargo build cache volume and restart (the index is re-fetched at every start anyway):
-
-```sh
-docker volume rm altered-uniques-api-target
+```pwsh
+./trust-ca.ps1      # Windows (certutil -user -addstore Root); use -Remove to uninstall
+./trust-ca.sh       # macOS / Linux (system trust store)
 ```
 
-The `altered-uniques-index` volume used by older versions (the GCS index downloaded to
-disk) is no longer mounted; you can delete it: `docker volume rm altered-uniques-index`.
+**Container CA trust:** `WithLocalTlsTrust` bind-mounts `ca-bundle.crt` to `/etc/ssl/certs/ca-certificates.crt` and `ca.crt` to `/etc/ssl/certs/altered-local-ca.crt` (read-only), sets `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS`, and adds `--add-host auth.altered.local.gd:host-gateway` (plus `s3.altered.local.gd:host-gateway` where needed) so containers reach Traefik over the host gateway at the same URL the browser uses.
 
-### uniques-ui (demo-ui)
+**Traefik routing:** `altered-traefik` (`traefik:v3.6`) mounts [traefik/dynamic.yml](traefik/dynamic.yml) and `.data/tls/` read-only, terminates TLS on `:443`, redirects `:80` to HTTPS, and routes each `*.altered.local.gd` hostname to the corresponding Aspire container alias (`passHostHeader: true` for SigV4 S3 signing). Special routes:
+- `draft.altered.local.gd/realtime` rewrites `^/realtime/v1/(.*)` to `/socket/$1` and sets `Host: altered-draft` for `supabase/realtime`.
+- `uniques-ui.altered.local.gd` rewrites `Host: localhost` because Vite's dev server allowlist does not include `*.local.gd`.
 
-`altered-uniques-ui` runs the repo's `demo-ui/` — a Vite + React SPA for the uniques API
-— via the Vite **dev server** (HMR). The dev image lives in the upstream repo at
-`demo-ui/docker/dev/Dockerfile` (`npm ci` baked at build time). The AppHost points the
-`uniques-ui` resource at it, bind-mounts `demo-ui/` at `/app` for HMR, and keeps a
-`node_modules` volume **seeded from the image** (the bind-mount would otherwise shadow the
-baked deps) — no runtime install. The volume name is keyed to a hash of `package-lock.json`,
-so a dependency change auto-uses a fresh (re-seeded) volume and the AppHost prunes the
-stale ones. `npm run dev` serves it.
+**HTTP fallback:** set `"Tls": { "Enabled": false }` in `appsettings.Local.json` to skip Traefik and run over plain HTTP on the direct ports (`:18080`, `:18181`, `:8001`-`:8013`, `:8333`/`:8888`, `:8025`, `:18182`) with `ASPNETCORE_ENVIRONMENT=Development`.
 
-The SPA calls the API **straight from the browser** (the API sets `CorsLayer::permissive`),
-so `VITE_API_BASE_URL` points at the browser-reachable API (`http://localhost:8005`) — no
-Vite proxy, no CORS work. Vite's port is published directly (`-p`, like Keycloak) on the
-same internal/external port (8004) so the HMR websocket lines up. **Open it at
-http://localhost:8004** — Vite's host allowlist permits `localhost` but not the
-`*.local.gd` host (that would need `server.allowedHosts`). Needs the `uniques` service
-running to have an API to talk to. The API URL comes from the `VITE_API_BASE_URL` env
-var — don't shadow it with a blank value in a `demo-ui/.env` / `.env.local`, which would
-route calls through Vite's unused `:8234` proxy instead.
+## SeaweedFS S3 (Object Storage)
+
+> MinIO removed its official Docker Hub/Quay images, so local S3 storage uses **SeaweedFS (`chrislusf/seaweedfs:latest`)**, matching `CardApi`'s integration tests.
+
+- **Container:** `altered-s3` (S3 API on `:8333` / `https://s3.altered.local.gd`, Filer UI on `:8888` / `https://s3-console.altered.local.gd`, data volume `altered-s3-data`).
+- **Config & init:** [s3/s3.json](s3/s3.json) defines credentials and bucket ACLs; `altered-s3-init` runs [s3/init-buckets.sh](s3/init-buckets.sh) once on start (idempotent) to push the IAM identity policy into SeaweedFS Filer (`/etc/iam/identity.json`, persisted in `altered-s3-data` — SeaweedFS 4.56 watches the filer rather than the static OS `/etc/s3.json` file), create the buckets, and seed them.
+- **Credentials & region:** access key `altereddev`, secret key `altereddevsecret`, region `fr-par`.
+- **Buckets:**
+  - `altered-reunion-formats` — **public read/list** (`manifest.json`, format pools, `deck-formats.json`, `deckfmt/`, `search/full_index.tar.zst` + `version.json`).
+  - `altered-cdn-backup` — **private** (CardApi CDN backups).
+  - `altered-gameapi-archives` — **private** (GameApi archives).
+- **Seed behavior:** `altered-s3-init` seeds from `.data/cardapi/public` (mounted read-only as `/seed-public`) if present; otherwise it fetches `search/full_index.tar.zst` (+ `version.json`) once from prod Scaleway S3 and seeds an empty `manifest.json` (`[]`) so `SearchApi` boots cleanly without 404s.
+- **SearchApi HTTP mode & hot-reload:** when `S3:Enabled=true` (and no `Uniques:IndexPath` or `Uniques:FormatsDirectory` override is set), `altered-uniques-api` runs with `APP_ENV=s3`, `INDEX__SOURCE=http`, `FORMATS__SOURCE__TYPE=http`, `FORMATS__SOURCE__MANIFEST_URL=http://altered-s3:8333/altered-reunion-formats/manifest.json`, and `FORMATS__RELOAD_INTERVAL_SECS=15`, and does **not** mount `uniques/local.toml`. CardApi publishes new formats and search indexes directly to SeaweedFS, and `SearchApi` hot-reloads them over HTTP (plus `/internal/reload` with `dev-reload-key`) **without restarting the AppHost**.
+
+Toggle with `"S3": { "Enabled": false }` in `appsettings.Local.json` to fall back to CardApi's local `.data/cardapi/public` directory and disk formats (`uniques/local.toml`).
+
+## Mailpit
+
+`altered-mailpit` (`axllent/mailpit:latest`) catches all outbound local email:
+- Web inbox: **https://mail.altered.local.gd** (fallback: `http://localhost:8025`).
+- SMTP (container network): `altered-mailpit:1025` (no auth, no TLS).
+
+The Keycloak realm sets `verifyEmail: true` and points `smtpServer` at `altered-mailpit:1025` (`from: noreply@altered.local.gd`). Pre-seeded users (`alice`, `bob`, `carol`) already have `emailVerified: true`; newly registered users receive their verification email in Mailpit. For optional Listmonk (`newsletter`), configure SMTP in the Listmonk admin UI as `altered-mailpit:1025`.
+
+## Keycloak on Postgres 15
+
+`altered-auth` is built from `AlteredAuth/build/Dockerfile` (custom `unique-attribute` provider + Altered themes) and runs **`start --optimized --import-realm`** backed by **Postgres 15** (`altered-auth-pg`, database/user `keycloak`, volume `altered-auth-pg-data`) — matching production instead of the old ephemeral H2 / `dev` stage setup. Theme/template hot-reload stays enabled via runtime options (`KC_SPI_THEME_CACHE_THEMES/TEMPLATES=false`, `KC_SPI_THEME_STATIC_MAX_AGE=-1`) and a read-only bind-mount of `AlteredAuth/build/themes`.
+
+Key realm additions (`AlteredAuth/dev/realm-export.json`):
+- HTTPS + HTTP fallback redirect URIs on `main-site`, `ownership-frontend`, and `toxicity-deckbuilder`.
+- Confidential clients for `altered-draft`, `altered-access-web`, `altered-access-svc` (service account), and `altered-reunion-client` (Tumult), alongside `players-readonly-svc`.
+- Optional scope `bga-game-history` (required by `GameApi`) attached to `main-site`, `toxicity-deckbuilder`, `altered-draft`, and `altered-reunion-client`.
+- Org groups/roles (`board`, `management`, `developer-team`, `beta-tester`, etc., including `access-*`, `tumult-beta`, `tumult-all-replays`, `ownership-rewards*`).
+
+> **Important:** Because Keycloak persists in Postgres (`altered-auth-pg-data`), `--import-realm` skips importing if the `players` realm already exists. After editing `AlteredAuth/dev/realm-export.json` (or running `node dev/clean.js` in `AlteredAuth`), remove the volume and restart to re-import:
+>
+> ```sh
+> docker volume rm altered-auth-pg-data
+> ```
+
+## Website on MySQL 8.0
+
+`altered-website` is plain PHP 8.4 + Apache backed by **`mysql:8.0`** (matching production `AlteredOps`), with `altered-website-db` persisting in a **new volume `altered-website-mysql-data`**. The legacy MariaDB volume (`altered-website-db-data`) is no longer mounted and can be removed manually once you no longer need old data:
+
+```sh
+docker volume rm altered-website-db-data
+```
+
+[website/config.local.php](website/config.local.php) is bind-mounted over the checkout copy and reads `AC_*` env vars passed by `apphost.cs` (defaulting to Traefik HTTPS URLs):
+- **`COMMUNITY_CDN_URL`** is hardcoded to the internal address `http://altered-cardapi:8080/storage/cdn` (fixing the old server-side `localhost:8008` bug), while **`COMMUNITY_CDN_PUBLIC_URL`** (`AC_COMMUNITY_CDN_PUBLIC_URL`) serves the browser-facing URL (`https://cardapi.altered.local.gd/storage/cdn`).
+- **`TOURNAMENTS_API_URL`** (`AC_TOURNAMENTS_API_URL`) points to `http://altered-gameapi:8080` (`GameApi`) with key `AC_TOURNAMENTS_API_KEY` (`dev-adjustment-key`).
+- **`FORMATS_MANIFEST_URL`** (`AC_FORMATS_MANIFEST_URL`) points to `http://altered-s3:8333/altered-reunion-formats/manifest.json` when S3 is enabled.
+- **`KC_SCOPES`** includes `bga-game-history` for `GameApi` reads.
+- `AC_STACK_SEED=1` and `AC_STACK_MIRROR=1` populate the prod menu and public content from `altered.re` on first boot (refresh via `docker exec <altered-website> php docker/stack/mirror-prod.php --force`).
+
+> **Prod & local Dockerfile parity note:** `AlteredOps/sync-with-servers/services/website/web/` was updated to match local security hardening (`a2enmod rewrite headers`, `ServerTokens Prod`, `ServerSignature Off`, `expose_php = Off`, `session.use_strict_mode = 1`). In `alteredcore-website/`, `docker/php-runtime.ini` now mirrors prod PHP settings (`display_errors = Off`, `display_startup_errors = Off`, `log_errors = On`, `error_reporting = E_ALL`, `expose_php = Off`, `session.use_strict_mode = 1`), and `docker/init-db.sh` auto-detects both `mysql` (`mysql:8.0`) and `mariadb` (`mariadb:10.11`) CLIs and env vars.
+
+## .NET Migrations & Production Mode
+
+All C#/.NET services run explicit one-shot EF Core **`migrations`** containers (mirroring prod) before the app starts (`Database__MigrateOnStartup=false` where applicable):
+- `altered-cardapi-migrations` (+ `altered-cardapi-seed`)
+- `altered-deckapi-migrations`
+- `altered-ownership-migrations`
+- `altered-bga-migrations`
+- `altered-gameapi-migrations`
+- `altered-draft-migrations` (when `draft` is enabled)
+
+When `Tls:Enabled=true`, the .NET services run with **`ASPNETCORE_ENVIRONMENT=Production`** (switching back to `Development` when `Tls:Enabled=false`). Note that `AlteredOwnership` only maps `/health` in `Development`, so its Aspire healthcheck automatically uses `/` in `Production`.
+
+## Optional Services
+
+Disabled by default in `appsettings.json`; enable under `Services:<name>:Enabled` in `appsettings.Local.json`:
+
+- **`draft`** (`altered-draft`): built with `draft-pg/Dockerfile` (`postgres:17.6` + `postgresql-17-wal2json`, `wal_level=logical`), `altered-draft-migrations`, `altered-draft` (`:8010`), and `supabase/realtime:v2.102.3` (routed at `/realtime`). When enabled, `decks`, `deckapi`, and `bga` automatically point `ALTERED_DRAFT_URL` / `AlteredDraft__BaseUrl` at `http://altered-draft:8080` instead of `http://host.docker.internal:8080`.
+- **`access`** (`altered-access`): AlteredAccess (`:8011`) with Postgres 17.6, hardened container options (`--read-only`, `--cap-drop=ALL`, `no-new-privileges`), wired to `altered-access-web` and `altered-access-svc`.
+- **`tumult`** (`altered-tumult-*`): TumultEngine (`engine` with `--stop-signal SIGINT`, `lobby` with `BETA_ROLE=tumult-beta` default, `client` on `:8012`) + Postgres 17.6, wired to `altered-gameapi` and `altered-reunion-client`.
+- **`newsletter`** (`altered-newsletter`): Listmonk `v6.2.0` (`:8013`) + Postgres `17-alpine` + `db-setup` using `AlteredOps` overlays (`i18n`, `static`, `sql`). `kc-sync` starts once `Newsletter:ListmonkApiToken` is configured in `appsettings.Local.json`.
+
+## Service Details
+
+### decks & deckapi
+- `altered-decks-api` (PHP/Symfony, `:8001`) and `altered-deckapi` (C#, `:8006`) share the local realm and sync decks in both directions when both are enabled.
+- `alice` is auto-seeded as admin in both DBs on startup.
+- Maintenance/API keys: `dev-maintenance-key` (DeckApi maintenance), `dev-bga-key` (BGA read-any-deck), `dev-gameapi-deckapi-key` (GameApi).
+
+### cardapi & gameapi
+- `altered-cardapi-seed` imports the latest public CardsData release (`CardApi:SeedTag` pins a tag) on an empty DB and publishes to SeaweedFS (`altered-reunion-formats`). To re-seed from scratch, remove `altered-cardapi-pg-data` and `altered-cardapi-cardsdata`. Admin key: `dev-admin-key` (+ `X-Actor`).
+- `altered-gameapi` (`:8009`) uses Postgres (`gameapi`), archives to SeaweedFS bucket `altered-gameapi-archives`, and falls back to `http://localhost:8007` for `AlteredBgaApi__BaseUrl` if `bga` is disabled (with a console warning). Keys: `dev-adjustment-key`, `dev-gameapi-deckapi-key`, `dev-gameserver-key`, `dev-lobby-key`, `dev-gamesync-key`.
+
+### SearchApi (formerly `uniques-search-api`)
+The repo key in `apphost.cs` and `RepoPaths` has been renamed to **`SearchApi`**, with automatic fallback to `uniques-search-api` (checks `RepoPaths:SearchApi` → `RepoPaths:uniques-search-api` → `<ReposDirectory>/SearchApi` → `<ReposDirectory>/uniques-search-api` → clones `SearchApi`).
+
+- Index priority order: `Uniques:IndexPath` (local disk) → SeaweedFS `http://altered-s3:8333/altered-reunion-formats/search/full_index.tar.zst` (when `S3:Enabled=true` and no private `FormatsDirectory`) → local `CardApi` HTTP → `Uniques:IndexUrl` / prod Scaleway archive.
+- `uniques/local.toml` is only mounted in disk fallback mode (when `S3:Enabled=false` or `Uniques:FormatsDirectory` is set).
+- To clear the cargo build cache without touching any DB: `docker volume rm altered-uniques-api-target`.
+
+### uniques-ui (`demo-ui`)
+Served via Vite dev server (HMR) on `http://localhost:8004` (and proxied at `https://uniques-ui.altered.local.gd`). `VITE_API_BASE_URL` points to `https://search.altered.local.gd` when `Tls:Enabled=true` (or `http://localhost:8005` under HTTP fallback). `node_modules` sits in a `package-lock.json`-hashed volume that auto-refreshes when dependencies change.
 
 ### dbgate
-
-`altered-dbgate` (http://localhost:18182) is a single web DB client for **every**
-database in the stack — the decks and collection Postgres instances and the website
-MariaDB — so you don't need a separate tool per engine. Connections are pre-seeded
-(read-only) from env in `apphost.cs` and reached over the Aspire network by each
-DB's resource-name alias; only the **enabled** services' DBs appear. Dev credentials
-are filled in already, so the connections are ready on open. (It replaces the
-per-service phpMyAdmin.)
-
-To keep the dashboard **Graph** tidy, `apphost.cs` hides the dev DB-password
-parameters and the auto-created `database` nodes (only the Postgres/MariaDB
-**instances** show — the databases are still created and fully functional, just
-not drawn), and declares a relationship from DbGate to each DB instance so it
-appears linked rather than as an island. Hiding is purely presentational
-(`WithInitialState(... IsHidden = true)`).
+`altered-dbgate` (https://dbgate.altered.local.gd / `http://localhost:18182`) pre-seeds connections for every enabled DB: `auth` (Postgres 15), `decks`, `deckapi`, `cardapi`, `bga`, `gameapi`, `collection`, `ownership`, `draft`, `access`, `tumult`, `newsletter`, and `website` (`mysql@dbgate-plugin-mysql`, MySQL 8.0).
 
 ## Configuration
 
-- `appsettings.json` — committed defaults; toggle services under `Services:*:Enabled`.
-- `appsettings.Local.json` — **not committed** (copy from `appsettings.Local.json.example`).
-  This is the "`.env`" of the repo: override `ReposDirectory` (where the Altered
-  repos live / get cloned, default: this repo's parent folder) and local secrets.
-
-## How the auth wiring works
-
-Keycloak uses one URL everywhere — `http://auth.altered.local.gd:18080` (set as
-`KC_HOSTNAME` and as each API's `KEYCLOAK_BASE_URL`). It works from both the browser
-and the API containers — with no hosts-file edit — which is what lets browser-driven
-flows started *by* a container (the decks `/admin` login) work too:
-
-- **Browser**: `*.local.gd` is public DNS resolving to `127.0.0.1` → the
-  `0.0.0.0:18080` publish, on loopback.
-- **Containers**: they'd resolve `auth.altered.local.gd` to `127.0.0.1` (themselves),
-  so we override it with `--add-host auth.altered.local.gd:host-gateway` → host gateway → the same
-  `0.0.0.0:18080` publish. Keycloak is published on `0.0.0.0` (not the `127.0.0.1`
-  the Aspire proxy would use) via an explicit `-p` in `apphost.cs`.
-
-A `*.localhost` host can't be used here: libc short-circuits `*.localhost` to
-loopback *inside* containers (and `--add-host` wouldn't override that).
-
-The `auth` image is built from `AlteredAuth/build/Dockerfile`, so it carries the
-custom `unique-attribute` provider (pseudo uniqueness) + Altered themes. We build
-its **`dev` stage** — the optimized prod build re-augmented for the embedded H2 DB —
-and run `start --optimized` (not `start-dev`). That skips Keycloak's slow per-start
-augmentation ("installing your custom providers…") while keeping the ephemeral H2 +
-realm re-import from `clean.js` on every start. Theme/template **hot-reload** is kept
-via runtime options (`KC_SPI_THEME_CACHE_THEMES/TEMPLATES=false`,
-`KC_SPI_THEME_STATIC_MAX_AGE=-1`) plus a bind-mount of `build/themes`, so theme edits
-show up without a restart or rebuild.
-
-## Getting a token for manual API testing
-
-`decks-api` uses the confidential client `toxicity-deckbuilder`, which requires
-user consent — so the CLI password grant doesn't work for it. Get a token via the
-browser authorization-code flow (login as `alice`, approve consent), or run the
-client app locally and let it drive the login.
-
-`decks-api` also supports `DEV_AUTH_ENABLED=true`: a token with `iss: "dev"` signed
-(HS256) with `APP_SECRET` is accepted, bypassing Keycloak — handy for quick tests.
+- `appsettings.json` — committed defaults (`Tls:Enabled`, `S3:Enabled`, `Mailpit:Enabled`, and `Services:*:Enabled`).
+- `appsettings.Local.json` — **not committed** (copy from [appsettings.Local.json.example](appsettings.Local.json.example)). Overrides `ReposDirectory`, `RepoPaths` (including `SearchApi` / `uniques-search-api`), `CardApi:SeedTag`, `Uniques:*`, `AlteredDraftUrl`, `Newsletter:ListmonkApiToken`, and service/infra toggles.
 
 ## Test data seeding
 
-Once the Aspire stack is running, populate rich test data across all services
-(calendar events, website CMS & features, decks, physical collection, digital
-ownership + boosters) without deleting existing data:
+Once the Aspire stack is running, populate idempotent test data across events, website MySQL 8.0 (or MariaDB), decks (+ `DeckApi` sync), collection, and ownership:
 
 ```pwsh
 ./seed.ps1      # Windows / PowerShell
 ./seed.sh       # bash
 ```
 
-Requires **Node.js 20+** (zero npm dependencies). Useful options:
+Requires **Node.js 20+** (zero npm dependencies). Options:
+- `--only=events,website,decks,collection,ownership` (or `--only events,decks`)
+- `--dry-run`
+- `--help` / `-h`
 
-- `--only=events,website,decks,collection,ownership` (or `--only events,decks`) — seed only specific modules. In PowerShell, quoting (`./seed.ps1 '--only=events,decks'`) is recommended; `seed.ps1` also re-joins unquoted comma arguments automatically.
-- `--dry-run` — preview what would be inserted without mutating databases or files.
-- `--help` / `-h` — print CLI usage and optional environment overrides (`DECKS_API_URL`, `COLLECTION_API_URL`, `ALTERED_CORE_URL`, `ALTERED_REPOS_DIR`, `WEBSITE_DB_PASSWORD`, `PG_PASSWORD`).
+`seed/seed-test-data.mjs` auto-detects `mysql` (for `mysql:8.0`) with fallback to `mariadb` inside the `altered-website-db` container, and defaults to the exposed direct HTTP ports (`DECKS_API_URL=http://localhost:8001`, `COLLECTION_API_URL=http://localhost:8002`) so it works out of the box. If you override those URLs to `https://*.altered.local.gd`, pass the local CA certificate:
 
-The `decks` module creates fixtures via the local `altered-decks-api` (`:8001`) and,
-when `altered-deckapi` is running, runs `dotnet /app/DeckApi.dll import-legacy` to sync
-decks, upvotes, and `view_count` into `DeckApi` (`:8006`, which `altered-website` reads).
+```pwsh
+$env:NODE_EXTRA_CA_CERTS = ".data/tls/ca.crt"
+$env:DECKS_API_URL = "https://decks.altered.local.gd"
+$env:COLLECTION_API_URL = "https://collection.altered.local.gd"
+./seed.ps1
+```
 
-The script is **idempotent**: re-running it skips already-seeded records and
-refreshes dynamic date windows (Frontier seasons, upcoming BGA tournaments, Deck
-Contest Vote window). Note that it merges seeded tournaments into the tracked file
-`alteredcore-website/features/events/data/bga-tournaments.json` (preserving existing
-non-seed entries; revert with `git checkout -- features/events/data/bga-tournaments.json`
-when done testing) and copies brand logos into the git-ignored
-`alteredcore-website/uploads/p_reunion-events/brands/` directory.
+Other optional env vars: `ALTERED_CORE_URL`, `ALTERED_REPOS_DIR`, `WEBSITE_DB_PASSWORD`, `PG_PASSWORD`.
 
-## Adding / removing a service
-
-Set `Services:<name>:Enabled` to `false` in `appsettings.Local.json` to skip a
-service, or add a new resource in `apphost.cs` (clone URL in `repoUrls`). Coming
-next: local cards-api, deckbuilder.
+Note that the `events` module merges seeded tournaments into `alteredcore-website/features/events/data/bga-tournaments.json` (revert with `git checkout -- features/events/data/bga-tournaments.json` when done testing) and copies brand logos into the git-ignored `alteredcore-website/uploads/p_reunion-events/brands/` directory.

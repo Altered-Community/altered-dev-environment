@@ -1,0 +1,290 @@
+# Traefik v3.6 dynamic configuration for altered-dev-environment.
+# Mounted read-only at /etc/traefik/dynamic.yml; wildcard cert/key live under /certs.
+#
+# Note on passHostHeader: Traefik v3 defaults passHostHeader to true, which is required
+# for SeaweedFS S3v4 presigned URLs (s3.altered.local.gd) and OAuth/OIDC redirects.
+# Exception: uniques-ui runs Vite 6 dev server, whose allowedHosts rejects *.local.gd,
+# so a middleware rewrites Host to "localhost" for that router only.
+
+tls:
+  certificates:
+    - certFile: /certs/wildcard.crt
+      keyFile: /certs/wildcard.key
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /certs/wildcard.crt
+        keyFile: /certs/wildcard.key
+
+http:
+  middlewares:
+    # @supabase/supabase-js hardcodes /realtime/v1/*; supabase/realtime serves /socket/*.
+    altered-draft-realtime-rewrite:
+      replacePathRegex:
+        regex: "^/realtime/v1/(.*)"
+        replacement: "/socket/$1"
+    # Multi-tenant supabase/realtime resolves the tenant by the request Host header.
+    altered-draft-realtime-host:
+      headers:
+        customRequestHeaders:
+          Host: "altered-draft"
+    # Vite 6 dev server rejects unknown Host headers when server.allowedHosts is unset.
+    altered-uniques-ui-host:
+      headers:
+        customRequestHeaders:
+          Host: "localhost"
+
+  routers:
+    altered-auth:
+      rule: "Host(`auth.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-auth
+
+    altered-website:
+      rule: "Host(`website.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-website
+
+    altered-decks-api:
+      rule: "Host(`decks.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-decks-api
+
+    altered-collection-api:
+      rule: "Host(`collection.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-collection-api
+
+    altered-ownership:
+      rule: "Host(`ownership.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-ownership
+
+    altered-uniques-ui:
+      rule: "Host(`uniques-ui.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      middlewares:
+        - altered-uniques-ui-host
+      service: altered-uniques-ui
+
+    altered-uniques-api:
+      rule: "Host(`search.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-uniques-api
+
+    altered-deckapi:
+      rule: "Host(`deckapi.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-deckapi
+
+    altered-bga-api:
+      rule: "Host(`bga-api.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-bga-api
+
+    altered-cardapi:
+      rule: "Host(`cardapi.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-cardapi
+
+    altered-gameapi:
+      rule: "Host(`gameapi.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-gameapi
+
+    altered-draft-realtime:
+      rule: "Host(`draft.altered.local.gd`) && PathPrefix(`/realtime`)"
+      entryPoints:
+        - websecure
+      priority: 100
+      tls: {}
+      middlewares:
+        - altered-draft-realtime-rewrite
+        - altered-draft-realtime-host
+      service: altered-draft-realtime
+
+    altered-draft:
+      rule: "Host(`draft.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-draft
+
+    altered-access:
+      rule: "Host(`access.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-access
+
+    altered-tumult-client:
+      rule: "Host(`tumult.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-tumult-client
+
+    altered-newsletter:
+      rule: "Host(`newsletter.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-newsletter
+
+    altered-s3:
+      rule: "Host(`s3.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-s3
+
+    altered-s3-console:
+      rule: "Host(`s3-console.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-s3-console
+
+    altered-mailpit:
+      rule: "Host(`mail.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-mailpit
+
+    altered-dbgate:
+      rule: "Host(`dbgate.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-dbgate
+
+    altered-traefik-dashboard:
+      rule: "Host(`traefik.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: api@internal
+
+  services:
+    altered-auth:
+      loadBalancer:
+        servers:
+          - url: "http://altered-auth:8080"
+
+    altered-website:
+      loadBalancer:
+        servers:
+          - url: "http://altered-website:80"
+
+    altered-decks-api:
+      loadBalancer:
+        servers:
+          - url: "http://altered-decks-api:80"
+
+    altered-collection-api:
+      loadBalancer:
+        servers:
+          - url: "http://altered-collection-api:80"
+
+    altered-ownership:
+      loadBalancer:
+        servers:
+          - url: "http://altered-ownership:8080"
+
+    altered-uniques-ui:
+      loadBalancer:
+        servers:
+          - url: "http://altered-uniques-ui:8004"
+
+    altered-uniques-api:
+      loadBalancer:
+        servers:
+          - url: "http://altered-uniques-api:8080"
+
+    altered-deckapi:
+      loadBalancer:
+        servers:
+          - url: "http://altered-deckapi:8080"
+
+    altered-bga-api:
+      loadBalancer:
+        servers:
+          - url: "http://altered-bga-api:8080"
+
+    altered-cardapi:
+      loadBalancer:
+        servers:
+          - url: "http://altered-cardapi:8080"
+
+    altered-gameapi:
+      loadBalancer:
+        servers:
+          - url: "http://altered-gameapi:8080"
+
+    altered-draft:
+      loadBalancer:
+        servers:
+          - url: "http://altered-draft:8080"
+
+    altered-draft-realtime:
+      loadBalancer:
+        servers:
+          - url: "http://altered-draft-realtime:4000"
+
+    altered-access:
+      loadBalancer:
+        servers:
+          - url: "http://altered-access:8080"
+
+    altered-tumult-client:
+      loadBalancer:
+        servers:
+          - url: "http://altered-tumult-client:8080"
+
+    altered-newsletter:
+      loadBalancer:
+        servers:
+          - url: "http://altered-newsletter:9000"
+
+    altered-s3:
+      loadBalancer:
+        servers:
+          - url: "http://altered-s3:8333"
+
+    altered-s3-console:
+      loadBalancer:
+        servers:
+          - url: "http://altered-s3:8888"
+
+    altered-mailpit:
+      loadBalancer:
+        servers:
+          - url: "http://altered-mailpit:8025"
+
+    altered-dbgate:
+      loadBalancer:
+        servers:
+          - url: "http://altered-dbgate:3000"

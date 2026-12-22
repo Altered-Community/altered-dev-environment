@@ -68,7 +68,13 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Starting Altered dev environment (Aspire). First run builds the auth + decks images and installs PHP deps; it can take a few minutes."
+# --- Git (needed only to clone missing sibling repos) ---
+if ! command -v git >/dev/null 2>&1; then
+  echo "Warning: 'git' is not installed; missing sibling repos cannot be cloned automatically." >&2
+fi
+
+echo "Starting Altered dev environment (Aspire). First run builds images and installs deps; it can take a few minutes."
+echo "Tip: after the first start, run ./trust-ca.sh once to trust the local *.altered.local.gd HTTPS CA (or set Tls:Enabled=false)."
 
 # Open the Aspire dashboard automatically once it's ready. The CLI logs the
 # dashboard login URL (with its one-time token) to ~/.aspire/logs/cli_*.log;

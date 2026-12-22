@@ -72,7 +72,13 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Host "Starting Altered dev environment (Aspire). First run builds the auth + decks images and installs PHP deps; it can take a few minutes." -ForegroundColor Cyan
+# --- Git (needed only to clone missing sibling repos) ---
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Host "Warning: 'git' is not installed; missing sibling repos cannot be cloned automatically." -ForegroundColor Yellow
+}
+
+Write-Host "Starting Altered dev environment (Aspire). First run builds images and installs deps; it can take a few minutes." -ForegroundColor Cyan
+Write-Host "Tip: after the first start, run ./trust-ca.ps1 once to trust the local *.altered.local.gd HTTPS CA (or set Tls:Enabled=false)." -ForegroundColor DarkCyan
 
 # Open the Aspire dashboard automatically once it's ready. The CLI logs the
 # dashboard login URL (with its one-time token) to ~/.aspire/logs/cli_*.log;
