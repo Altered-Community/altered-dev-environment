@@ -71,7 +71,7 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 - Exception: `auth.altered.local.gd` (and `s3.altered.local.gd` when needed) are mapped via `--add-host <host>:host-gateway` so containers reach Traefik at the exact same URL as the browser (required for OIDC `iss` matching and S3 SigV4).
 
 **Unified `altered-website` dev container contract (`alteredcore-website/docker/dev/Dockerfile`):**
-- Built from `alteredcore-website/docker/dev/Dockerfile` (Rust + Angular 22 + embedded `SearchApi`, `SERVER_ROLES=all` by default; `web` or `search` if only one of `Services:website` / `Services:uniques` is enabled).
+- Built from `alteredcore-website/docker/dev/Dockerfile` (unified Rust + Angular 22 + embedded `SearchApi`; always runs both website and search in-process).
 - Sibling bind mounts: `alteredcore-website` → `/workspace/alteredcore-website` (rw), `SearchApi` → `/workspace/SearchApi` (ro, so `backend/server/Cargo.toml`'s `path = "../../../SearchApi/uniques-http-api"` resolves natively).
 - Persistent volumes: `altered-website-cargo-target` → `/workspace/alteredcore-website/backend/server/target`, `altered-website-frontend-node-modules-<hash>` → `/workspace/alteredcore-website/frontend/node_modules`, `altered-website-search-cache` → `/var/cache/search` (`INDEX__HTTP__CACHE_DIR`).
 - Configured 100% via environment variables matching `alteredcore-website/backend/server/src/config.rs` (no `config.local.php` and no `uniques/local.toml`). Listens on `:8080` (`GET /healthz/live` healthcheck; `GET /healthz/ready` readiness).

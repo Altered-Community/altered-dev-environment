@@ -124,7 +124,7 @@ Key realm additions (`AlteredAuth/dev/realm-export.json`):
 `altered-website` runs the unified **Rust (Axum 0.8 + SQLx) + Angular 22 + embedded `SearchApi`** server on port `8080` (direct HTTP fallback `:18181`, Traefik HTTPS on both `https://website.altered.local.gd` and `https://search.altered.local.gd`), backed by **`mysql:8.0`** (`altered-website-db`, volume `altered-website-mysql-data`).
 
 All settings and internal/public service URLs are passed directly as environment variables from `apphost.cs` (matching `alteredcore-website/backend/server/src/config.rs`, with no `config.local.php` and no `uniques/local.toml`):
-- **`SERVER_ROLES`** defaults to `all` when both `Services:website` and `Services:uniques` are enabled (or `web` / `search` if one is disabled).
+- Embedded `SearchApi` runs in-process inside `altered-website` (no separate `altered-uniques-api` container or `SERVER_ROLES` toggle).
 - **`COMMUNITY_CDN_URL`** points internally to `http://altered-cardapi:8080/storage/cdn`, while **`COMMUNITY_CDN_PUBLIC_URL`** serves the browser-facing URL (`https://cardapi.altered.local.gd/storage/cdn`).
 - **`TOURNAMENTS_API_URL`** points to `http://altered-gameapi:8080` (`GameApi`) with key `TOURNAMENTS_API_KEY` (`dev-adjustment-key`).
 - **`FORMATS_MANIFEST_URL`** points to `http://altered-s3:8333/altered-reunion-formats/manifest.json` when S3 is enabled.

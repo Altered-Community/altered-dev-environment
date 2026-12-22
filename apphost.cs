@@ -46,20 +46,8 @@ var tlsEnabled = builder.Configuration.GetValue("Tls:Enabled", true);
 var s3Enabled = builder.Configuration.GetValue("S3:Enabled", true);
 var mailpitEnabled = builder.Configuration.GetValue("Mailpit:Enabled", true);
 
-// Unified website + embedded SearchApi roles (single `altered-website` Rust container on port 8080).
-// Keeping both Services:website and Services:uniques toggles preserves backwards compatibility with
-// existing appsettings.Local.json files while letting devs disable search indexing (`SERVER_ROLES=web`)
-// or run search-only (`SERVER_ROLES=search`).
-var webRoleEnabled = Enabled("website");
-var searchRoleEnabled = Enabled("uniques");
-var unifiedWebsiteEnabled = webRoleEnabled || searchRoleEnabled;
-var websiteServerRoles = (webRoleEnabled, searchRoleEnabled) switch
-{
-    (true, true) => "all",
-    (true, false) => "web",
-    (false, true) => "search",
-    _ => "all",
-};
+// Unified website + embedded SearchApi (single `altered-website` Rust container on port 8080).
+var unifiedWebsiteEnabled = Enabled("website") || Enabled("uniques");
 
 // ---------------------------------------------------------------------------
 // Repos: clone on demand, otherwise use the local checkout.
@@ -477,7 +465,7 @@ if (Enabled("cardapi"))
         .WithBindMount(cardApiCdnDir, "/data/cdn")
         .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
         .WithEnvironment("DeckApi__MaintenanceKey", "dev-maintenance-key")
-        .WithEnvironment("SearchApi__BaseUrl", searchRoleEnabled ? "http://altered-website:8080" : "")
+        .WithEnvironment("SearchApi__BaseUrl", unifiedWebsiteEnabled ? "http://altered-website:8080" : "")
         .WithEnvironment("SearchApi__ReloadKey", "dev-reload-key")
         .WaitFor(cardApiDb)
         .WaitForCompletion(cardApiMigrations)
@@ -566,7 +554,7 @@ if (Enabled("deckapi"))
         .WithEnvironment("Keycloak__BaseUrl", AuthUrl)
         .WithEnvironment("Keycloak__Realm", "players")
         .WithEnvironment("Auth__RequireDeckScopes", "true")
-        .WithEnvironment("UniquesSearch__BaseUrl", builder.Configuration["DeckApi:UniquesSearchUrl"] ?? (searchRoleEnabled ? "http://altered-website:8080" : "https://search.altered.re"))
+        .WithEnvironment("UniquesSearch__BaseUrl", builder.Configuration["DeckApi:UniquesSearchUrl"] ?? (unifiedWebsiteEnabled ? "http://altered-website:8080" : "https://search.altered.re"))
         .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
         .WithEnvironment("Legacy__BaseUrl", Enabled("decks") ? "http://altered-decks-api" : "")
         .WithEnvironment("Legacy__TimeoutMs", "5000")
@@ -785,7 +773,7 @@ if (Enabled("bga"))
             : Enabled("decks") ? "http://altered-decks-api:80" : "https://decks.alteredcore.org")
         .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
         .WithEnvironment("DeckApi__ApiKey", "dev-bga-key")
-        .WithEnvironment("UniquesSearch__BaseUrl", searchRoleEnabled ? "http://altered-website:8080"
+        .WithEnvironment("UniquesSearch__BaseUrl", unifiedWebsiteEnabled ? "http://altered-website:8080"
             : builder.Configuration["Bga:UniquesSearchUrl"] ?? "https://search.altered.re")
         .WithEnvironment("Ownership__BaseUrl", Enabled("ownership") ? "http://altered-ownership:8080" : "")
         .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
@@ -908,24 +896,20 @@ if (unifiedWebsiteEnabled)
     var searchApiRepo = SearchApiRepo();
     var uniquesPublicUrl = tlsEnabled ? "https://search.altered.local.gd" : "http://localhost:18181";
 
-    IResourceBuilder<MySqlServerResource>? websiteDb = null;
-    if (webRoleEnabled)
-    {
-        var websiteDbPassword = builder.AddParameter("altered-website-db-password", "root", secret: true)
-            .WithInitialState(Hidden("Parameter"));
-        websiteDb = builder.AddMySql("altered-website-db", websiteDbPassword)
-            .WithImage("mysql", "8.0")
-            .WithEnvironment("MYSQL_DATABASE", "alteredcore")
-            .WithEnvironment("MYSQL_USER", "alteredcore")
-            .WithEnvironment("MYSQL_PASSWORD", "alteredcore")
-            .WithEnvironment("DB_PREFIX", "dev_")
-            .WithBindMount(Path.Combine(websiteRepo, "sql"), "/tmp/sql", isReadOnly: true)
-            .WithBindMount(
-                Path.Combine(websiteRepo, "docker", "init-db.sh"),
-                "/docker-entrypoint-initdb.d/01-schema.sh",
-                isReadOnly: true)
-            .WithDataVolume("altered-website-mysql-data");
-    }
+    var websiteDbPassword = builder.AddParameter("altered-website-db-password", "root", secret: true)
+        .WithInitialState(Hidden("Parameter"));
+    var websiteDb = builder.AddMySql("altered-website-db", websiteDbPassword)
+        .WithImage("mysql", "8.0")
+        .WithEnvironment("MYSQL_DATABASE", "alteredcore")
+        .WithEnvironment("MYSQL_USER", "alteredcore")
+        .WithEnvironment("MYSQL_PASSWORD", "alteredcore")
+        .WithEnvironment("DB_PREFIX", "dev_")
+        .WithBindMount(Path.Combine(websiteRepo, "sql"), "/tmp/sql", isReadOnly: true)
+        .WithBindMount(
+            Path.Combine(websiteRepo, "docker", "init-db.sh"),
+            "/docker-entrypoint-initdb.d/01-schema.sh",
+            isReadOnly: true)
+        .WithDataVolume("altered-website-mysql-data");
 
     var frontendLock = Path.Combine(websiteRepo, "frontend", "package-lock.json");
     var frontendNmTag = File.Exists(frontendLock)
@@ -944,7 +928,6 @@ if (unifiedWebsiteEnabled)
         .WithVolume("altered-website-search-cache", "/var/cache/search")
         .WithHttpEndpoint(port: 18181, targetPort: 8080, name: "http")
         .WithHttpHealthCheck("/healthz/live", endpointName: "http")
-        .WithEnvironment("SERVER_ROLES", websiteServerRoles)
         .WithEnvironment("BIND_ADDR", "0.0.0.0")
         .WithEnvironment("PORT", "8080")
         .WithEnvironment("AC_SITE_ROOT", "/workspace/alteredcore-website")
@@ -973,7 +956,6 @@ if (unifiedWebsiteEnabled)
         // Internal & public upstream service URLs (strict internal-alias vs browser-public split)
         .WithEnvironment("CARDS_API_URL", CardsProdUrl)
         .WithEnvironment("CDN_URL", "https://cdn.alteredcore.org")
-        .WithEnvironment("UNIQUES_API_URL", "http://127.0.0.1:8080")
         .WithEnvironment("UNIQUES_API_PUBLIC_URL", uniquesPublicUrl)
         .WithEnvironment("DECKS_API_URL", "http://altered-deckapi:8080")
         .WithEnvironment("DECKS_API_MAINTENANCE_KEY", "dev-maintenance-key")
@@ -995,24 +977,17 @@ if (unifiedWebsiteEnabled)
             url.Url = "/";
         });
 
-    if (webRoleEnabled)
-    {
-        website
-            .WithEnvironment("DB_HOST", "altered-website-db")
-            .WithEnvironment("DB_PORT", "3306")
-            .WithEnvironment("DB_NAME", "alteredcore")
-            .WithEnvironment("DB_USER", "alteredcore")
-            .WithEnvironment("DB_PASS", "alteredcore")
-            .WithEnvironment("DB_PREFIX", "dev_")
-            .WithEnvironment("AC_INIT_ADMIN_PASSWORD", "admin")
-            .WithEnvironment("AC_STACK_SEED", "1")
-            .WithEnvironment("AC_STACK_MIRROR", "1");
-    }
-
-    if (websiteDb is not null)
-    {
-        website.WaitFor(websiteDb);
-    }
+    website
+        .WithEnvironment("DB_HOST", "altered-website-db")
+        .WithEnvironment("DB_PORT", "3306")
+        .WithEnvironment("DB_NAME", "alteredcore")
+        .WithEnvironment("DB_USER", "alteredcore")
+        .WithEnvironment("DB_PASS", "alteredcore")
+        .WithEnvironment("DB_PREFIX", "dev_")
+        .WithEnvironment("AC_INIT_ADMIN_PASSWORD", "admin")
+        .WithEnvironment("AC_STACK_SEED", "1")
+        .WithEnvironment("AC_STACK_MIRROR", "1")
+        .WaitFor(websiteDb);
 
     if (tlsEnabled)
     {
@@ -1030,136 +1005,132 @@ if (unifiedWebsiteEnabled)
     }
 
     // Embedded SearchApi configuration (SeaweedFS HTTP mode + local disk cache, or local disk fallback).
+    var uniquesIndexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
+        ? customIndexUrl
+        : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst";
+
+    var usingLocalIndex = false;
     var usingS3Index = false;
-    var hasValidPrivateFormats = false;
-    if (searchRoleEnabled)
+    var usingCardApiIndex = false;
+    var reloadIntervalSecs = "15";
+
+    website
+        .WithEnvironment("INDEX__HTTP__CACHE_DIR", "/var/cache/search")
+        .WithUrl($"{uniquesPublicUrl}/api/v2/cards?limit=1", "search (sample)");
+
+    var uniquesIndexPath = builder.Configuration["Uniques:IndexPath"];
+    if (!string.IsNullOrWhiteSpace(uniquesIndexPath))
     {
-        var uniquesIndexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
-            ? customIndexUrl
-            : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst";
-
-        var usingLocalIndex = false;
-        var usingCardApiIndex = false;
-        var reloadIntervalSecs = "15";
-
-        website
-            .WithEnvironment("INDEX__HTTP__CACHE_DIR", "/var/cache/search")
-            .WithUrl($"{uniquesPublicUrl}/api/v2/cards?limit=1", "search (sample)");
-
-        var uniquesIndexPath = builder.Configuration["Uniques:IndexPath"];
-        if (!string.IsNullOrWhiteSpace(uniquesIndexPath))
+        var hostIndexPath = Path.GetFullPath(Path.Combine(searchApiRepo, uniquesIndexPath));
+        if (Directory.Exists(hostIndexPath))
         {
-            var hostIndexPath = Path.GetFullPath(Path.Combine(searchApiRepo, uniquesIndexPath));
-            if (Directory.Exists(hostIndexPath))
-            {
-                website.WithBindMount(hostIndexPath, "/index", isReadOnly: true)
-                    .WithEnvironment("INDEX__SOURCE", "disk")
-                    .WithEnvironment("INDEX__PATH", "/index");
-                Console.WriteLine($"[altered] website/search: using local index directory {hostIndexPath}");
-                usingLocalIndex = true;
-            }
-            else if (File.Exists(hostIndexPath))
-            {
-                website.WithBindMount(Path.GetDirectoryName(hostIndexPath)!, "/index", isReadOnly: true)
-                    .WithEnvironment("INDEX__SOURCE", "disk")
-                    .WithEnvironment("INDEX__PATH", $"/index/{Path.GetFileName(hostIndexPath)}");
-                Console.WriteLine($"[altered] website/search: using local index archive {hostIndexPath}");
-                usingLocalIndex = true;
-            }
-            else
-            {
-                Console.WriteLine($"[altered] website/search: Uniques:IndexPath '{hostIndexPath}' not found; falling back to next available index source.");
-            }
+            website.WithBindMount(hostIndexPath, "/index", isReadOnly: true)
+                .WithEnvironment("INDEX__SOURCE", "disk")
+                .WithEnvironment("INDEX__PATH", "/index");
+            Console.WriteLine($"[altered] website/search: using local index directory {hostIndexPath}");
+            usingLocalIndex = true;
         }
-
-        var privateFormatsDir = builder.Configuration["Uniques:FormatsDirectory"];
-        hasValidPrivateFormats = !string.IsNullOrWhiteSpace(privateFormatsDir)
-            && File.Exists(Path.Combine(privateFormatsDir, "manifest.json"));
-
-        if (!usingLocalIndex && s3Enabled && !hasValidPrivateFormats && s3InitApp is not null)
+        else if (File.Exists(hostIndexPath))
         {
-            var s3IndexUrl = $"{S3InternalUrl}/{FormatsBucket}/search/full_index.tar.zst";
-            website
-                .WaitForCompletion(s3InitApp)
-                .WithEnvironment("INDEX__SOURCE", "http")
-                .WithEnvironment("INDEX__HTTP__URL", s3IndexUrl);
-            usingS3Index = true;
-            Console.WriteLine($"[altered] website/search: using SeaweedFS index over HTTP ({s3IndexUrl})");
-        }
-        else if (!usingLocalIndex && cardApiApp is not null
-            && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")))
-        {
-            var localIndexUrl = $"{CardApiStorageUrl}/search/full_index.tar.zst";
-            website.WaitFor(cardApiApp)
-                .WithEnvironment("INDEX__SOURCE", "http")
-                .WithEnvironment("INDEX__HTTP__URL", localIndexUrl);
-            usingCardApiIndex = true;
-            Console.WriteLine($"[altered] website/search: using local CardApi index over HTTP ({localIndexUrl})");
-        }
-        else if (!usingLocalIndex)
-        {
-            website.WithEnvironment("INDEX__SOURCE", "http")
-                .WithEnvironment("INDEX__HTTP__URL", uniquesIndexUrl);
-            reloadIntervalSecs = "300";
-        }
-
-        website
-            .WithEnvironment("INDEX__RELOAD__ENABLED", "true")
-            .WithEnvironment("INDEX__RELOAD__INTERVAL_SECS", reloadIntervalSecs)
-            .WithEnvironment("INDEX__RELOAD__API_KEY", "dev-reload-key");
-
-        if (cardApiApp is not null && !usingS3Index)
-        {
-            if (!usingCardApiIndex)
-                website.WithEnvironment("INDEX__NONUNIQUE__URL", $"{CardApiStorageUrl}/search");
-            website.WithEnvironment("INDEX__NONUNIQUE__RELOAD_INTERVAL_SECS", "15");
-        }
-
-        if (s3Enabled && !hasValidPrivateFormats && s3InitApp is not null)
-        {
-            website
-                .WithEnvironment("FORMATS__SOURCE__TYPE", "http")
-                .WithEnvironment("FORMATS__SOURCE__MANIFEST_URL", $"{S3InternalUrl}/{FormatsBucket}/manifest.json")
-                .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "15");
-            Console.WriteLine($"[altered] website/search: using SeaweedFS formats manifest over HTTP ({S3InternalUrl}/{FormatsBucket}/manifest.json)");
+            website.WithBindMount(Path.GetDirectoryName(hostIndexPath)!, "/index", isReadOnly: true)
+                .WithEnvironment("INDEX__SOURCE", "disk")
+                .WithEnvironment("INDEX__PATH", $"/index/{Path.GetFileName(hostIndexPath)}");
+            Console.WriteLine($"[altered] website/search: using local index archive {hostIndexPath}");
+            usingLocalIndex = true;
         }
         else
         {
-            string? diskFormatsHostDir = null;
-            if (hasValidPrivateFormats)
+            Console.WriteLine($"[altered] website/search: Uniques:IndexPath '{hostIndexPath}' not found; falling back to next available index source.");
+        }
+    }
+
+    var privateFormatsDir = builder.Configuration["Uniques:FormatsDirectory"];
+    var hasValidPrivateFormats = !string.IsNullOrWhiteSpace(privateFormatsDir)
+        && File.Exists(Path.Combine(privateFormatsDir, "manifest.json"));
+
+    if (!usingLocalIndex && s3Enabled && !hasValidPrivateFormats && s3InitApp is not null)
+    {
+        var s3IndexUrl = $"{S3InternalUrl}/{FormatsBucket}/search/full_index.tar.zst";
+        website
+            .WaitForCompletion(s3InitApp)
+            .WithEnvironment("INDEX__SOURCE", "http")
+            .WithEnvironment("INDEX__HTTP__URL", s3IndexUrl);
+        usingS3Index = true;
+        Console.WriteLine($"[altered] website/search: using SeaweedFS index over HTTP ({s3IndexUrl})");
+    }
+    else if (!usingLocalIndex && cardApiApp is not null
+        && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")))
+    {
+        var localIndexUrl = $"{CardApiStorageUrl}/search/full_index.tar.zst";
+        website.WaitFor(cardApiApp)
+            .WithEnvironment("INDEX__SOURCE", "http")
+            .WithEnvironment("INDEX__HTTP__URL", localIndexUrl);
+        usingCardApiIndex = true;
+        Console.WriteLine($"[altered] website/search: using local CardApi index over HTTP ({localIndexUrl})");
+    }
+    else if (!usingLocalIndex)
+    {
+        website.WithEnvironment("INDEX__SOURCE", "http")
+            .WithEnvironment("INDEX__HTTP__URL", uniquesIndexUrl);
+        reloadIntervalSecs = "300";
+    }
+
+    website
+        .WithEnvironment("INDEX__RELOAD__ENABLED", "true")
+        .WithEnvironment("INDEX__RELOAD__INTERVAL_SECS", reloadIntervalSecs)
+        .WithEnvironment("INDEX__RELOAD__API_KEY", "dev-reload-key");
+
+    if (cardApiApp is not null && !usingS3Index)
+    {
+        if (!usingCardApiIndex)
+            website.WithEnvironment("INDEX__NONUNIQUE__URL", $"{CardApiStorageUrl}/search");
+        website.WithEnvironment("INDEX__NONUNIQUE__RELOAD_INTERVAL_SECS", "15");
+    }
+
+    if (s3Enabled && !hasValidPrivateFormats && s3InitApp is not null)
+    {
+        website
+            .WithEnvironment("FORMATS__SOURCE__TYPE", "http")
+            .WithEnvironment("FORMATS__SOURCE__MANIFEST_URL", $"{S3InternalUrl}/{FormatsBucket}/manifest.json")
+            .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "15");
+        Console.WriteLine($"[altered] website/search: using SeaweedFS formats manifest over HTTP ({S3InternalUrl}/{FormatsBucket}/manifest.json)");
+    }
+    else
+    {
+        string? diskFormatsHostDir = null;
+        if (hasValidPrivateFormats)
+        {
+            diskFormatsHostDir = privateFormatsDir!;
+            Console.WriteLine($"[altered] website/search: using private formats from {privateFormatsDir}");
+        }
+        else
+        {
+            if (!string.IsNullOrWhiteSpace(privateFormatsDir))
             {
-                diskFormatsHostDir = privateFormatsDir!;
-                Console.WriteLine($"[altered] website/search: using private formats from {privateFormatsDir}");
+                Console.WriteLine($"[altered] website/search: Uniques:FormatsDirectory '{privateFormatsDir}' has no manifest.json; using fallback formats/.");
+            }
+
+            if (File.Exists(Path.Combine(cardApiPublicDir, "manifest.json")))
+            {
+                diskFormatsHostDir = cardApiPublicDir;
+                Console.WriteLine("[altered] website/search: using the formats published by the local CardApi (disk)");
             }
             else
             {
-                if (!string.IsNullOrWhiteSpace(privateFormatsDir))
+                var repoFormatsDir = Path.Combine(searchApiRepo, "formats");
+                if (Directory.Exists(repoFormatsDir))
                 {
-                    Console.WriteLine($"[altered] website/search: Uniques:FormatsDirectory '{privateFormatsDir}' has no manifest.json; using fallback formats/.");
-                }
-
-                if (File.Exists(Path.Combine(cardApiPublicDir, "manifest.json")))
-                {
-                    diskFormatsHostDir = cardApiPublicDir;
-                    Console.WriteLine("[altered] website/search: using the formats published by the local CardApi (disk)");
-                }
-                else
-                {
-                    var repoFormatsDir = Path.Combine(searchApiRepo, "formats");
-                    if (Directory.Exists(repoFormatsDir))
-                    {
-                        diskFormatsHostDir = repoFormatsDir;
-                    }
+                    diskFormatsHostDir = repoFormatsDir;
                 }
             }
+        }
 
-            if (diskFormatsHostDir is not null)
-            {
-                website.WithBindMount(diskFormatsHostDir, "/formats", isReadOnly: true)
-                    .WithEnvironment("FORMATS__SOURCE__TYPE", "disk")
-                    .WithEnvironment("FORMATS__SOURCE__PATH", "/formats")
-                    .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "5");
-            }
+        if (diskFormatsHostDir is not null)
+        {
+            website.WithBindMount(diskFormatsHostDir, "/formats", isReadOnly: true)
+                .WithEnvironment("FORMATS__SOURCE__TYPE", "disk")
+                .WithEnvironment("FORMATS__SOURCE__PATH", "/formats")
+                .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "5");
         }
     }
 
@@ -1167,60 +1138,54 @@ if (unifiedWebsiteEnabled)
 
     if (gameApiResource is not null) website.WithReferenceRelationship(gameApiResource);
     if (cardApiResource is not null) website.WithReferenceRelationship(cardApiResource);
-    if (s3App is not null && searchRoleEnabled && (usingS3Index || (s3Enabled && !hasValidPrivateFormats)))
+    if (s3App is not null && (usingS3Index || (s3Enabled && !hasValidPrivateFormats)))
     {
         website.WithReferenceRelationship(s3App.Resource);
     }
 
     websiteResource = website.Resource;
-    if (searchRoleEnabled)
+    decksApp?.WithEnvironment("UNIQUES_SEARCH_API_URL", "http://altered-website:8080");
+    uniquesUiApp?.WithReferenceRelationship(websiteResource);
+    bgaApp?.WithReferenceRelationship(websiteResource);
+    deckApiApp?.WithReferenceRelationship(websiteResource);
+    cardApiApp?.WithReferenceRelationship(websiteResource);
+
+    websiteDb.WithParentRelationship(website.Resource);
+
+    const string websiteAdminSeedSql =
+        "INSERT INTO dev_users (kc_sub, is_admin, group_id) " +
+        "VALUES ('11111111-1111-1111-1111-111111111111', 1, 1) " +
+        "ON DUPLICATE KEY UPDATE is_admin = 1, group_id = 1;";
+
+    websiteDb.OnResourceReady(async (_, _, ct) =>
     {
-        decksApp?.WithEnvironment("UNIQUES_SEARCH_API_URL", "http://altered-website:8080");
-        uniquesUiApp?.WithReferenceRelationship(websiteResource);
-        bgaApp?.WithReferenceRelationship(websiteResource);
-        deckApiApp?.WithReferenceRelationship(websiteResource);
-        cardApiApp?.WithReferenceRelationship(websiteResource);
-    }
+        var connectionString = await websiteDb.Resource.ConnectionStringExpression.GetValueAsync(ct)
+            + ";Database=alteredcore";
 
-    if (websiteDb is not null)
-    {
-        websiteDb.WithParentRelationship(website.Resource);
-
-        const string websiteAdminSeedSql =
-            "INSERT INTO dev_users (kc_sub, is_admin, group_id) " +
-            "VALUES ('11111111-1111-1111-1111-111111111111', 1, 1) " +
-            "ON DUPLICATE KEY UPDATE is_admin = 1, group_id = 1;";
-
-        websiteDb.OnResourceReady(async (_, _, ct) =>
+        const int maxAttempts = 10;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var connectionString = await websiteDb.Resource.ConnectionStringExpression.GetValueAsync(ct)
-                + ";Database=alteredcore";
-
-            const int maxAttempts = 10;
-            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            try
             {
-                try
+                await using var conn = new MySqlConnection(connectionString);
+                await conn.OpenAsync(ct);
+                await using var cmd = new MySqlCommand(websiteAdminSeedSql, conn);
+                await cmd.ExecuteNonQueryAsync(ct);
+                Console.WriteLine("[altered] website admin seed applied.");
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (attempt == maxAttempts)
                 {
-                    await using var conn = new MySqlConnection(connectionString);
-                    await conn.OpenAsync(ct);
-                    await using var cmd = new MySqlCommand(websiteAdminSeedSql, conn);
-                    await cmd.ExecuteNonQueryAsync(ct);
-                    Console.WriteLine("[altered] website admin seed applied.");
+                    Console.WriteLine($"[altered] website admin seed FAILED after {maxAttempts} attempts ({ex.Message}).");
                     return;
                 }
-                catch (Exception ex)
-                {
-                    if (attempt == maxAttempts)
-                    {
-                        Console.WriteLine($"[altered] website admin seed FAILED after {maxAttempts} attempts ({ex.Message}).");
-                        return;
-                    }
-                    Console.WriteLine($"[altered] website admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
-                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
-                }
+                Console.WriteLine($"[altered] website admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
+                await Task.Delay(TimeSpan.FromSeconds(3), ct);
             }
-        });
-    }
+        }
+    });
 }
 
 // ===========================================================================
