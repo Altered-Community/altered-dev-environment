@@ -78,6 +78,8 @@ define('DECKS_API_URL',     'http://altered-deckapi:8080');
 // DeckApi of the Frontier season picked there.
 define('DECKS_API_MAINTENANCE_KEY', 'dev-maintenance-key');
 define('CDN_URL',           'https://cdn.alteredcore.org');
+// Local CardApi community CDN mirror (card forge uploads + set logos).
+define('COMMUNITY_CDN_URL', 'http://localhost:8008/storage/cdn');
 // Server-side proxy target: reach the ownership container by its Aspire network
 // alias (host 8003 -> container 8080), same pattern as decks/collection above.
 // The browser-facing URL (ownership.altered.local.gd:8003) can't be used here —

@@ -127,8 +127,8 @@ pushes its releases to the CardsData repo and publishes to an object storage buc
     and pools; DeckApi, which does not wait for CardApi, picks them up within 30 s (`Formats:ConfigRefreshSeconds`).
   - The uniques API loads the index CardApi built (`POST /api/admin/search-index`) and the pools it published, when
     there are some: the AppHost checks the directory **at start**, so restart the AppHost after the first index build
-    or pool publication. Before that: the prod index and the repo's formats, as before. `Uniques:IndexPath`,
-    `Uniques:IndexUrl` and `Uniques:FormatsDirectory` still win.
+    or pool publication. Before that: `Uniques:IndexUrl` (default: prod index) and the repo's formats, as before.
+    `Uniques:IndexPath` and `Uniques:FormatsDirectory` still win.
 - **Admin**: `X-Api-Key: dev-admin-key`, plus `X-Actor: <name>` on writes.
 - **Checkout**: `"RepoPaths": { "CardApi": "C:/…/CardApi" }` in `appsettings.Local.json` when it is not in
   `ReposDirectory` (works for any repo).
@@ -254,18 +254,18 @@ in DbGate. Two things to know:
   which only pre-downloads the old GCS index), and keeps the cargo build cache in the
   `altered-uniques-api-target` volume (first build is slow, like decks; later starts
   are fast).
-- **Index** — the **same archive prod serves**:
-  `https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst`
-  (~77 MB, uniques + non-uniques). The server fetches it itself over HTTPS at every
-  start (`INDEX__SOURCE=http`, no credentials, nothing cached on disk), so the local
-  search always runs on the current prod data. Overrides, in `appsettings.Local.json`:
-  - `Uniques:IndexPath` — a **local** index: a `.tar.zst` archive or an index directory
-    (e.g. `build/full_index/ALL_SETS` from `cli-indexer`), absolute or relative to the
-    uniques-search-api checkout. Bind-mounted read-only and loaded from disk; wins over
-    the URL. If the path doesn't exist, the AppHost warns and falls back to the URL.
-  - `Uniques:IndexUrl` — another public archive URL instead of the prod one.
-
-  No hot-reload of the index: restart the resource to pick up a new archive.
+- **Index** — fetched over HTTP with hot-reload via sibling `version.json` / `sha256`
+  verification (`INDEX__SOURCE=http`, mirroring prod). Priority order:
+  1. `Uniques:IndexPath` (in `appsettings.Local.json`) — a **local** `.tar.zst` archive or
+     index directory (e.g. `build/full_index/ALL_SETS` from `cli-indexer`), absolute or
+     relative to the uniques-search-api checkout; bind-mounted read-only and loaded from
+     disk (`INDEX__SOURCE=disk`, hot-reload every 15 s).
+  2. Local `CardApi` index (`search/full_index.tar.zst`), served from
+     `http://altered-cardapi:8080/storage/public/search/full_index.tar.zst` (both full index
+     and non-unique overlay hot-reloaded over HTTP every 15 s and via `/internal/reload`).
+  3. `Uniques:IndexUrl` or the prod archive
+     `https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst`
+     (~77 MB, hot-reloaded every 300 s; local CardApi non-unique overlay stays enabled).
 
 Config is driven by env + the app's own `default.toml` (`PORT` and `INDEX__*` overrides)
 — its per-environment toml files are optional, so no config file is bind-mounted.

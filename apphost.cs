@@ -75,6 +75,7 @@ IResource? uniquesApiResource = null;
 // Deckfmt, search index) and serves at /storage/public/. Null when the cardapi service is off.
 string? cardApiPublicDir = null;
 IResource? cardApiResource = null;
+IResourceBuilder<ContainerResource>? cardApiApp = null;
 
 // Services bga-api talks to, captured for its graph edges (null when off).
 IResource? deckApiResource = null;
@@ -314,7 +315,9 @@ if (Enabled("cardapi"))
 {
     var cardApiRepo = Repo("CardApi");
     cardApiPublicDir = Path.Combine(appHostDir, ".data", "cardapi", "public");
+    var cardApiCdnDir = Path.Combine(appHostDir, ".data", "cardapi", "cdn");
     Directory.CreateDirectory(cardApiPublicDir);
+    Directory.CreateDirectory(cardApiCdnDir);
 
     var cardApiPgPassword = builder.AddParameter("altered-cardapi-db-password", "altereddev", secret: true)
         .WithInitialState(Hidden("Parameter"));
@@ -350,18 +353,33 @@ if (Enabled("cardapi"))
         .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
         .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
         .WithBindMount(cardApiPublicDir, "/data/public")
+        .WithEnvironment("Storage__Buckets__cdn__Directory", "/data/cdn")
+        .WithEnvironment("Storage__Buckets__cdn__PublicUrl", "http://localhost:8008/storage/cdn")
+        .WithEnvironment("Cdn__Directory", "/data/cdn")
+        .WithEnvironment("Cdn__PublicUrl", "http://localhost:8008/storage/cdn")
+        .WithBindMount(cardApiCdnDir, "/data/cdn")
         // Notified after a formats publication / season switch, and probed for a published pool.
         .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
         .WithEnvironment("DeckApi__MaintenanceKey", "dev-maintenance-key")
         .WithEnvironment("SearchApi__BaseUrl", Enabled("uniques") ? "http://altered-uniques-api:8080" : "")
+        .WithEnvironment("SearchApi__ReloadKey", "dev-reload-key")
         .WaitForCompletion(cardApiSeed)
         .WithHttpHealthCheck("/healthz")
         .WithUrl("http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
         .WithUrl("http://cardapi.altered.local.gd:8008/api/formats", "formats");
 
+    var localIndexerBinDir = Path.Combine(appHostDir, ".data", "bin");
+    if (File.Exists(Path.Combine(localIndexerBinDir, "cli-indexer")))
+    {
+        cardApi.WithBindMount(localIndexerBinDir, "/local-bin", isReadOnly: true)
+            .WithEnvironment("SearchIndex__IndexerPath", "/local-bin/cli-indexer");
+        Console.WriteLine($"[altered] cardapi: using local cli-indexer from {localIndexerBinDir}");
+    }
+
     cardApiPg.WithParentRelationship(cardApi.Resource);
     cardApiSeed.WithParentRelationship(cardApi.Resource);
     cardApiResource = cardApi.Resource;
+    cardApiApp = cardApi;
 
     var publishedIndex = File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst"));
     var publishedFormats = File.Exists(Path.Combine(cardApiPublicDir, "manifest.json"));
@@ -796,13 +814,15 @@ if (Enabled("uniques"))
     //      relative to the uniques-search-api checkout. Bind-mounted read-only at /index
     //      and loaded from disk (index.source = "disk"). For an archive we mount its
     //      PARENT dir, so the loader's "nonunique/ next to the archive" fallback still works.
-    //   2. The index the local CardApi built (search/full_index.tar.zst in its public
-    //      directory), when there is one. Loaded from disk: no wait on CardApi at boot.
+    //   2. The index the local CardApi built (`search/full_index.tar.zst`), fetched over
+    //      HTTP from `altered-cardapi` with version.json/sha256 hot-reload — matching prod.
     //   3. Uniques:IndexUrl — any public archive URL (index.source = "http").
     //   4. Default: the SAME archive prod serves (uniques + nonunique/, ~77 MB), fetched
-    //      by the binary itself over plain HTTPS at every start — so the local search runs
+    //      by the binary itself over plain HTTPS with hot-reload — so the local search runs
     //      on the current prod data, with no cached copy to go stale.
     var usingLocalIndex = false;
+    var usingCardApiIndex = false;
+    var reloadIntervalSecs = "15";
     var uniquesIndexPath = builder.Configuration["Uniques:IndexPath"];
     if (!string.IsNullOrWhiteSpace(uniquesIndexPath))
     {
@@ -825,22 +845,39 @@ if (Enabled("uniques"))
         }
         else
         {
-            Console.WriteLine($"[altered] uniques: Uniques:IndexPath '{hostIndexPath}' not found; falling back to {uniquesIndexUrl}.");
+            Console.WriteLine($"[altered] uniques: Uniques:IndexPath '{hostIndexPath}' not found; falling back to next available index source.");
         }
     }
-    if (!usingLocalIndex && cardApiPublicDir is not null
+
+    if (!usingLocalIndex && cardApiApp is not null && cardApiPublicDir is not null
         && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")))
     {
-        uniquesApi.WithBindMount(Path.Combine(cardApiPublicDir, "search"), "/cardapi-search", isReadOnly: true)
-            .WithEnvironment("INDEX__SOURCE", "disk")
-            .WithEnvironment("INDEX__PATH", "/cardapi-search/full_index.tar.zst");
-        Console.WriteLine("[altered] uniques: using the index built by the local CardApi");
-        usingLocalIndex = true;
+        // Mirror prod: fetch both full_index.tar.zst and the non-unique overlay from CardApi over HTTP.
+        // NonUniqueOverlaySource derives <base>/search automatically from INDEX__HTTP__URL.
+        var localIndexUrl = $"{CardApiStorageUrl}/search/full_index.tar.zst";
+        uniquesApi.WaitFor(cardApiApp)
+            .WithEnvironment("INDEX__SOURCE", "http")
+            .WithEnvironment("INDEX__HTTP__URL", localIndexUrl);
+        usingCardApiIndex = true;
+        Console.WriteLine($"[altered] uniques: using local CardApi index over HTTP ({localIndexUrl})");
     }
-    if (!usingLocalIndex)
+    else if (!usingLocalIndex)
     {
         uniquesApi.WithEnvironment("INDEX__SOURCE", "http")
             .WithEnvironment("INDEX__HTTP__URL", uniquesIndexUrl);
+        reloadIntervalSecs = "300";
+    }
+
+    uniquesApi.WithEnvironment("INDEX__RELOAD__ENABLED", "true")
+        .WithEnvironment("INDEX__RELOAD__INTERVAL_SECS", reloadIntervalSecs);
+
+    if (cardApiApp is not null)
+    {
+        // Keep the local CardApi non-unique overlay active over HTTP (without blocking startup when CardApi is not the primary source).
+        if (!usingCardApiIndex)
+            uniquesApi.WithEnvironment("INDEX__NONUNIQUE__URL", $"{CardApiStorageUrl}/search");
+        uniquesApi.WithEnvironment("INDEX__NONUNIQUE__RELOAD_INTERVAL_SECS", "15")
+            .WithEnvironment("INDEX__RELOAD__API_KEY", "dev-reload-key");
     }
 
     // Optional private formats: if Uniques:FormatsDirectory (appsettings.Local.json, not
