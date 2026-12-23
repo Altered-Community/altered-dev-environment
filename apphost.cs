@@ -46,9 +46,6 @@ var tlsEnabled = builder.Configuration.GetValue("Tls:Enabled", true);
 var s3Enabled = builder.Configuration.GetValue("S3:Enabled", true);
 var mailpitEnabled = builder.Configuration.GetValue("Mailpit:Enabled", true);
 
-// Unified website + embedded SearchApi (single `altered-website` Rust container on port 8080).
-var unifiedWebsiteEnabled = Enabled("website") || Enabled("uniques");
-
 // ---------------------------------------------------------------------------
 // Repos: clone on demand, otherwise use the local checkout.
 // ---------------------------------------------------------------------------
@@ -77,6 +74,12 @@ var AuthUrl = tlsEnabled ? "https://auth.altered.local.gd" : "http://auth.altere
 var AuthHostHeader = tlsEnabled ? "auth.altered.local.gd" : "auth.altered.local.gd:18080";
 var websitePublicUrl = tlsEnabled ? "https://website.altered.local.gd" : "http://website.altered.local.gd:18181";
 const string CardsProdUrl = "https://cards.alteredcore.org";
+
+// SearchApi: container alias for the other services, public URL for the browser; production when `uniques` is off.
+const string SearchProdUrl = "https://search.altered.re";
+var searchUrl = Enabled("uniques") ? "http://altered-uniques-api:8080" : SearchProdUrl;
+var searchPublicUrl = !Enabled("uniques") ? SearchProdUrl
+    : tlsEnabled ? "https://search.altered.local.gd" : "http://localhost:8005";
 
 // S3 (SeaweedFS) shared constants. Matches CardApi/tests/CardApi.Tests/Publishing/S3ObjectStoreTests.cs.
 const string S3Image = "chrislusf/seaweedfs";
@@ -136,15 +139,13 @@ IResourceBuilder<ContainerResource>? collectionApp = null;
 IResourceBuilder<ContainerResource>? s3App = null;
 IResourceBuilder<ContainerResource>? s3InitApp = null;
 IResource? mailpitResource = null;
-IResource? websiteResource = null;
 IResource? cardApiResource = null;
 IResourceBuilder<ContainerResource>? cardApiApp = null;
 IResource? deckApiResource = null;
 IResourceBuilder<ContainerResource>? deckApiApp = null;
+IResource? uniquesApiResource = null;
 IResource? ownershipResource = null;
 IResource? bgaResource = null;
-IResourceBuilder<ContainerResource>? bgaApp = null;
-IResourceBuilder<ContainerResource>? uniquesUiApp = null;
 IResource? gameApiResource = null;
 
 // Injects the host-gateway override for auth.altered.local.gd (always, so containers reach
@@ -465,7 +466,7 @@ if (Enabled("cardapi"))
         .WithBindMount(cardApiCdnDir, "/data/cdn")
         .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
         .WithEnvironment("DeckApi__MaintenanceKey", "dev-maintenance-key")
-        .WithEnvironment("SearchApi__BaseUrl", unifiedWebsiteEnabled ? "http://altered-website:8080" : "")
+        .WithEnvironment("SearchApi__BaseUrl", Enabled("uniques") ? searchUrl : "")
         .WithEnvironment("SearchApi__ReloadKey", "dev-reload-key")
         .WaitFor(cardApiDb)
         .WaitForCompletion(cardApiMigrations)
@@ -554,7 +555,7 @@ if (Enabled("deckapi"))
         .WithEnvironment("Keycloak__BaseUrl", AuthUrl)
         .WithEnvironment("Keycloak__Realm", "players")
         .WithEnvironment("Auth__RequireDeckScopes", "true")
-        .WithEnvironment("UniquesSearch__BaseUrl", builder.Configuration["DeckApi:UniquesSearchUrl"] ?? (unifiedWebsiteEnabled ? "http://altered-website:8080" : "https://search.altered.re"))
+        .WithEnvironment("UniquesSearch__BaseUrl", builder.Configuration["DeckApi:UniquesSearchUrl"] ?? searchUrl)
         .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
         .WithEnvironment("Legacy__BaseUrl", Enabled("decks") ? "http://altered-decks-api" : "")
         .WithEnvironment("Legacy__TimeoutMs", "5000")
@@ -717,11 +718,146 @@ if (Enabled("ownership"))
 }
 
 // ===========================================================================
+// uniques — SearchApi (local). Rust/Axum search over every card, kept in memory.
+//
+// Dev Dockerfile contract (SearchApi/docker/dev/Dockerfile): the checkout is bind-mounted
+// at /app and `cargo run -p uniques-http-api --release` builds it into the target volume.
+// Listens on PORT=8080 (`GET /healthz`, `/api/v2/*`, `POST /internal/reload`); the port only
+// opens once the index is loaded.
+//
+// CardApi publishes three things to its public bucket, all picked up without a restart: the
+// format files, the full index and, between two full indexes, the overlay (`nonunique.tar.zst`).
+// ===========================================================================
+if (Enabled("uniques"))
+{
+    var searchApiRepo = SearchApiRepo();
+
+    // CardApi's public bucket: SeaweedFS, or the /storage/public that CardApi serves itself without S3.
+    var publicBucketUrl = s3Enabled ? $"{S3InternalUrl}/{FormatsBucket}" : CardApiStorageUrl;
+    const string indexObject = "search/full_index.tar.zst";
+
+    var uniquesApi = builder.AddDockerfile("altered-uniques-api", Path.Combine(searchApiRepo, "docker", "dev"))
+        .WithBindMount(searchApiRepo, "/app")
+        .WithVolume("altered-uniques-api-target", "/app/target")
+        .WithVolume("altered-uniques-api-cache", "/var/cache/uniques-http-api")
+        .WithHttpEndpoint(port: 8005, targetPort: 8080, name: "http")
+        .WithHttpHealthCheck("/healthz", endpointName: "http")
+        // Everything is set here: an APP_ENV without a config file ignores the checkout's own config/local.toml.
+        .WithEnvironment("APP_ENV", "aspire")
+        .WithEnvironment("PORT", "8080")
+        .WithEnvironment("INDEX__HTTP__CACHE_DIR", "/var/cache/uniques-http-api")
+        .WithEnvironment("INDEX__RELOAD__ENABLED", "true")
+        .WithEnvironment("INDEX__RELOAD__API_KEY", "dev-reload-key")
+        .WithUrl($"{searchPublicUrl}/api/v2/cards?limit=1", "cards (sample)");
+
+    // Index: Uniques:IndexPath, else the one of the local CardApi, else Uniques:IndexUrl (default: production).
+    string? hostIndexPath = null;
+    if (builder.Configuration["Uniques:IndexPath"] is { Length: > 0 } configuredIndexPath)
+    {
+        hostIndexPath = Path.GetFullPath(Path.Combine(searchApiRepo, configuredIndexPath));
+        if (!Path.Exists(hostIndexPath))
+        {
+            Console.WriteLine($"[altered] uniques: Uniques:IndexPath '{hostIndexPath}' not found; falling back to the next available index source.");
+            hostIndexPath = null;
+        }
+    }
+
+    var hasPublishedIndex = s3Enabled
+        || (cardApiApp is not null && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")));
+    var reloadIntervalSecs = "15";
+    if (hostIndexPath is not null)
+    {
+        var isDirectory = Directory.Exists(hostIndexPath);
+        uniquesApi
+            .WithBindMount(isDirectory ? hostIndexPath : Path.GetDirectoryName(hostIndexPath)!, "/index", isReadOnly: true)
+            .WithEnvironment("INDEX__SOURCE", "disk")
+            .WithEnvironment("INDEX__PATH", isDirectory ? "/index" : $"/index/{Path.GetFileName(hostIndexPath)}");
+        Console.WriteLine($"[altered] uniques: using local index {hostIndexPath}");
+    }
+    else
+    {
+        var indexUrl = $"{publicBucketUrl}/{indexObject}";
+        if (!hasPublishedIndex)
+        {
+            indexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
+                ? customIndexUrl
+                : $"https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/{indexObject}";
+            reloadIntervalSecs = cardApiApp is null ? "300" : "15";
+        }
+
+        uniquesApi
+            .WithEnvironment("INDEX__SOURCE", "http")
+            .WithEnvironment("INDEX__HTTP__URL", indexUrl);
+        Console.WriteLine($"[altered] uniques: using index over HTTP ({indexUrl})");
+    }
+
+    uniquesApi.WithEnvironment("INDEX__RELOAD__INTERVAL_SECS", reloadIntervalSecs);
+    if (cardApiApp is not null && (hostIndexPath is not null || !hasPublishedIndex))
+    {
+        // SearchApi looks for the overlay next to its index; this index is not in CardApi's bucket.
+        uniquesApi.WithEnvironment("INDEX__OVERLAY__URL", $"{publicBucketUrl}/search/nonunique.tar.zst");
+    }
+
+    // Formats: Uniques:FormatsDirectory, else the ones of the local CardApi, else SearchApi/formats.
+    string? diskFormatsDir = null;
+    if (builder.Configuration["Uniques:FormatsDirectory"] is { Length: > 0 } privateFormatsDir)
+    {
+        if (File.Exists(Path.Combine(privateFormatsDir, "manifest.json")))
+        {
+            diskFormatsDir = privateFormatsDir;
+        }
+        else
+        {
+            Console.WriteLine($"[altered] uniques: Uniques:FormatsDirectory '{privateFormatsDir}' has no manifest.json; falling back to the next available formats.");
+        }
+    }
+
+    if (diskFormatsDir is null && !s3Enabled)
+    {
+        diskFormatsDir = File.Exists(Path.Combine(cardApiPublicDir, "manifest.json"))
+            ? cardApiPublicDir
+            : Path.Combine(searchApiRepo, "formats");
+    }
+
+    if (diskFormatsDir is not null)
+    {
+        uniquesApi
+            .WithBindMount(diskFormatsDir, "/formats", isReadOnly: true)
+            .WithEnvironment("FORMATS__SOURCE__TYPE", "disk")
+            .WithEnvironment("FORMATS__SOURCE__PATH", "/formats")
+            .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "5");
+        Console.WriteLine($"[altered] uniques: using formats from {diskFormatsDir}");
+    }
+    else
+    {
+        uniquesApi
+            .WithEnvironment("FORMATS__SOURCE__TYPE", "http")
+            .WithEnvironment("FORMATS__SOURCE__MANIFEST_URL", $"{publicBucketUrl}/manifest.json")
+            .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "15");
+        Console.WriteLine($"[altered] uniques: using formats over HTTP ({publicBucketUrl}/manifest.json)");
+    }
+
+    WithLocalTlsTrust(uniquesApi, addS3Host: true, addAuthHost: false);
+
+    if (s3InitApp is not null)
+    {
+        uniquesApi.WaitForCompletion(s3InitApp).WithReferenceRelationship(s3App!.Resource);
+    }
+    else if (cardApiApp is not null && hostIndexPath is null && hasPublishedIndex)
+    {
+        uniquesApi.WaitFor(cardApiApp);
+    }
+
+    uniquesApiResource = uniquesApi.Resource;
+    decksApp?.WithEnvironment("UNIQUES_SEARCH_API_URL", searchUrl);
+    cardApiApp?.WithReferenceRelationship(uniquesApiResource);
+    deckApiApp?.WithReferenceRelationship(uniquesApiResource);
+}
+
+// ===========================================================================
 // uniques-ui — SearchApi/demo-ui (local). Vite 6 + React 19 HMR dev server.
 // Published directly on 0.0.0.0:8004 so HMR WebSockets line up; Traefik also
 // exposes https://uniques-ui.altered.local.gd (rewriting Host: localhost).
-// Hits the embedded SearchApi inside `altered-website` (https://search.altered.local.gd
-// under TLS, or http://localhost:18181 under HTTP fallback).
 // ===========================================================================
 if (Enabled("uniques-ui"))
 {
@@ -738,10 +874,10 @@ if (Enabled("uniques-ui"))
         .WithBindMount(Path.Combine(uniquesUiRepo, "demo-ui"), "/app")
         .WithVolume(nmVolume, "/app/node_modules")
         .WithContainerRuntimeArgs("-p", "0.0.0.0:8004:8004")
-        .WithEnvironment("VITE_API_BASE_URL", tlsEnabled ? "https://search.altered.local.gd" : "http://localhost:18181")
+        .WithEnvironment("VITE_API_BASE_URL", searchPublicUrl)
         .WithUrl("http://localhost:8004/", "demo-ui");
 
-    uniquesUiApp = uniquesUi;
+    if (uniquesApiResource is not null) uniquesUi.WithReferenceRelationship(uniquesApiResource);
 }
 
 // ===========================================================================
@@ -773,8 +909,10 @@ if (Enabled("bga"))
             : Enabled("decks") ? "http://altered-decks-api:80" : "https://decks.alteredcore.org")
         .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
         .WithEnvironment("DeckApi__ApiKey", "dev-bga-key")
-        .WithEnvironment("UniquesSearch__BaseUrl", unifiedWebsiteEnabled ? "http://altered-website:8080"
-            : builder.Configuration["Bga:UniquesSearchUrl"] ?? "https://search.altered.re")
+        .WithEnvironment("UniquesSearch__BaseUrl",
+            !Enabled("uniques") && builder.Configuration["Bga:UniquesSearchUrl"] is { Length: > 0 } bgaSearchUrl
+                ? bgaSearchUrl
+                : searchUrl)
         .WithEnvironment("Ownership__BaseUrl", Enabled("ownership") ? "http://altered-ownership:8080" : "")
         .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
         .WithEnvironment("KeycloakAdmin__BaseUrl", AuthUrl)
@@ -796,10 +934,10 @@ if (Enabled("bga"))
     if (deckApiResource is not null) bga.WithReferenceRelationship(deckApiResource);
     if (decksApp is not null) bga.WithReferenceRelationship(decksApp.Resource);
     if (ownershipResource is not null) bga.WithReferenceRelationship(ownershipResource);
+    if (uniquesApiResource is not null) bga.WithReferenceRelationship(uniquesApiResource);
     bgaPg.WithParentRelationship(bga.Resource);
     bgaMigrations.WithParentRelationship(bga.Resource);
     bgaResource = bga.Resource;
-    bgaApp = bga;
 }
 
 // ===========================================================================
@@ -873,28 +1011,20 @@ if (Enabled("gameapi"))
 }
 
 // ===========================================================================
-// website — unified alteredcore-website (Rust/Axum + Angular 22 + embedded SearchApi),
-// backed by MySQL 8.0 (matching prod AlteredOps). Replaces both the former PHP/Apache
-// website container and the former standalone `altered-uniques-api` container.
+// website — alteredcore-website (Rust/Axum + Angular 22), backed by MySQL 8.0 (matching prod
+// AlteredOps). Calls SearchApi over HTTP (UNIQUES_API_URL) for the Unique cards.
 //
 // Dev Dockerfile contract (alteredcore-website/docker/dev/Dockerfile):
 //   - Build context: `alteredcore-website/docker/dev`
-//   - Sibling bind mounts at runtime:
-//       /workspace/alteredcore-website  (read-write checkout)
-//       /workspace/SearchApi            (read-only checkout, so backend/server/Cargo.toml's
-//                                        `path = "../../../SearchApi/uniques-http-api"` resolves)
+//   - Bind mount at runtime: /workspace/alteredcore-website (read-write checkout)
 //   - Persistent volumes:
 //       altered-website-cargo-target                -> /workspace/alteredcore-website/backend/server/target
 //       altered-website-frontend-node-modules-<tag> -> /workspace/alteredcore-website/frontend/node_modules
-//       altered-website-search-cache                -> /var/cache/search (INDEX__HTTP__CACHE_DIR)
-//   - Listens on PORT=8080 (`GET /healthz/live`, `GET /healthz/ready`, `/`, `/api/v1/*`, `/api/*`,
-//     `/api/v2/*`, `POST /internal/reload`).
+//   - Listens on PORT=8080 (`GET /healthz/live`, `GET /healthz/ready`, `/`, `/api/v1/*`, `/api/*`).
 // ===========================================================================
-if (unifiedWebsiteEnabled)
+if (Enabled("website"))
 {
     var websiteRepo = Repo("alteredcore-website");
-    var searchApiRepo = SearchApiRepo();
-    var uniquesPublicUrl = tlsEnabled ? "https://search.altered.local.gd" : "http://localhost:18181";
 
     var websiteDbPassword = builder.AddParameter("altered-website-db-password", "root", secret: true)
         .WithInitialState(Hidden("Parameter"));
@@ -922,10 +1052,8 @@ if (unifiedWebsiteEnabled)
         ?? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("altered-local-dev-encryption-key"))).ToLowerInvariant();
     var website = builder.AddDockerfile("altered-website", Path.Combine(websiteRepo, "docker", "dev"))
         .WithBindMount(websiteRepo, "/workspace/alteredcore-website")
-        .WithBindMount(searchApiRepo, "/workspace/SearchApi", isReadOnly: true)
         .WithVolume("altered-website-cargo-target", "/workspace/alteredcore-website/backend/server/target")
         .WithVolume(frontendNmVolume, "/workspace/alteredcore-website/frontend/node_modules")
-        .WithVolume("altered-website-search-cache", "/var/cache/search")
         .WithHttpEndpoint(port: 18181, targetPort: 8080, name: "http")
         .WithHttpHealthCheck("/healthz/live", endpointName: "http")
         .WithEnvironment("BIND_ADDR", "0.0.0.0")
@@ -956,7 +1084,8 @@ if (unifiedWebsiteEnabled)
         // Internal & public upstream service URLs (strict internal-alias vs browser-public split)
         .WithEnvironment("CARDS_API_URL", CardsProdUrl)
         .WithEnvironment("CDN_URL", "https://cdn.alteredcore.org")
-        .WithEnvironment("UNIQUES_API_PUBLIC_URL", uniquesPublicUrl)
+        .WithEnvironment("UNIQUES_API_URL", searchUrl)
+        .WithEnvironment("UNIQUES_API_PUBLIC_URL", searchPublicUrl)
         .WithEnvironment("DECKS_API_URL", "http://altered-deckapi:8080")
         .WithEnvironment("DECKS_API_MAINTENANCE_KEY", "dev-maintenance-key")
         .WithEnvironment("COMMUNITY_CDN_URL", "http://altered-cardapi:8080/storage/cdn")
@@ -1004,151 +1133,11 @@ if (unifiedWebsiteEnabled)
             .WithEnvironment("LISTMONK_API_TOKEN", builder.Configuration["Newsletter:ListmonkApiToken"] ?? "");
     }
 
-    // Embedded SearchApi configuration (SeaweedFS HTTP mode + local disk cache, or local disk fallback).
-    var uniquesIndexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
-        ? customIndexUrl
-        : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst";
-
-    var usingLocalIndex = false;
-    var usingS3Index = false;
-    var usingCardApiIndex = false;
-    var reloadIntervalSecs = "15";
-
-    website
-        .WithEnvironment("INDEX__HTTP__CACHE_DIR", "/var/cache/search")
-        .WithUrl($"{uniquesPublicUrl}/api/v2/cards?limit=1", "search (sample)");
-
-    var uniquesIndexPath = builder.Configuration["Uniques:IndexPath"];
-    if (!string.IsNullOrWhiteSpace(uniquesIndexPath))
-    {
-        var hostIndexPath = Path.GetFullPath(Path.Combine(searchApiRepo, uniquesIndexPath));
-        if (Directory.Exists(hostIndexPath))
-        {
-            website.WithBindMount(hostIndexPath, "/index", isReadOnly: true)
-                .WithEnvironment("INDEX__SOURCE", "disk")
-                .WithEnvironment("INDEX__PATH", "/index");
-            Console.WriteLine($"[altered] website/search: using local index directory {hostIndexPath}");
-            usingLocalIndex = true;
-        }
-        else if (File.Exists(hostIndexPath))
-        {
-            website.WithBindMount(Path.GetDirectoryName(hostIndexPath)!, "/index", isReadOnly: true)
-                .WithEnvironment("INDEX__SOURCE", "disk")
-                .WithEnvironment("INDEX__PATH", $"/index/{Path.GetFileName(hostIndexPath)}");
-            Console.WriteLine($"[altered] website/search: using local index archive {hostIndexPath}");
-            usingLocalIndex = true;
-        }
-        else
-        {
-            Console.WriteLine($"[altered] website/search: Uniques:IndexPath '{hostIndexPath}' not found; falling back to next available index source.");
-        }
-    }
-
-    var privateFormatsDir = builder.Configuration["Uniques:FormatsDirectory"];
-    var hasValidPrivateFormats = !string.IsNullOrWhiteSpace(privateFormatsDir)
-        && File.Exists(Path.Combine(privateFormatsDir, "manifest.json"));
-
-    if (!usingLocalIndex && s3Enabled && !hasValidPrivateFormats && s3InitApp is not null)
-    {
-        var s3IndexUrl = $"{S3InternalUrl}/{FormatsBucket}/search/full_index.tar.zst";
-        website
-            .WaitForCompletion(s3InitApp)
-            .WithEnvironment("INDEX__SOURCE", "http")
-            .WithEnvironment("INDEX__HTTP__URL", s3IndexUrl);
-        usingS3Index = true;
-        Console.WriteLine($"[altered] website/search: using SeaweedFS index over HTTP ({s3IndexUrl})");
-    }
-    else if (!usingLocalIndex && cardApiApp is not null
-        && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")))
-    {
-        var localIndexUrl = $"{CardApiStorageUrl}/search/full_index.tar.zst";
-        website.WaitFor(cardApiApp)
-            .WithEnvironment("INDEX__SOURCE", "http")
-            .WithEnvironment("INDEX__HTTP__URL", localIndexUrl);
-        usingCardApiIndex = true;
-        Console.WriteLine($"[altered] website/search: using local CardApi index over HTTP ({localIndexUrl})");
-    }
-    else if (!usingLocalIndex)
-    {
-        website.WithEnvironment("INDEX__SOURCE", "http")
-            .WithEnvironment("INDEX__HTTP__URL", uniquesIndexUrl);
-        reloadIntervalSecs = "300";
-    }
-
-    website
-        .WithEnvironment("INDEX__RELOAD__ENABLED", "true")
-        .WithEnvironment("INDEX__RELOAD__INTERVAL_SECS", reloadIntervalSecs)
-        .WithEnvironment("INDEX__RELOAD__API_KEY", "dev-reload-key");
-
-    if (cardApiApp is not null && !usingS3Index)
-    {
-        if (!usingCardApiIndex)
-            website.WithEnvironment("INDEX__NONUNIQUE__URL", $"{CardApiStorageUrl}/search");
-        website.WithEnvironment("INDEX__NONUNIQUE__RELOAD_INTERVAL_SECS", "15");
-    }
-
-    if (s3Enabled && !hasValidPrivateFormats && s3InitApp is not null)
-    {
-        website
-            .WithEnvironment("FORMATS__SOURCE__TYPE", "http")
-            .WithEnvironment("FORMATS__SOURCE__MANIFEST_URL", $"{S3InternalUrl}/{FormatsBucket}/manifest.json")
-            .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "15");
-        Console.WriteLine($"[altered] website/search: using SeaweedFS formats manifest over HTTP ({S3InternalUrl}/{FormatsBucket}/manifest.json)");
-    }
-    else
-    {
-        string? diskFormatsHostDir = null;
-        if (hasValidPrivateFormats)
-        {
-            diskFormatsHostDir = privateFormatsDir!;
-            Console.WriteLine($"[altered] website/search: using private formats from {privateFormatsDir}");
-        }
-        else
-        {
-            if (!string.IsNullOrWhiteSpace(privateFormatsDir))
-            {
-                Console.WriteLine($"[altered] website/search: Uniques:FormatsDirectory '{privateFormatsDir}' has no manifest.json; using fallback formats/.");
-            }
-
-            if (File.Exists(Path.Combine(cardApiPublicDir, "manifest.json")))
-            {
-                diskFormatsHostDir = cardApiPublicDir;
-                Console.WriteLine("[altered] website/search: using the formats published by the local CardApi (disk)");
-            }
-            else
-            {
-                var repoFormatsDir = Path.Combine(searchApiRepo, "formats");
-                if (Directory.Exists(repoFormatsDir))
-                {
-                    diskFormatsHostDir = repoFormatsDir;
-                }
-            }
-        }
-
-        if (diskFormatsHostDir is not null)
-        {
-            website.WithBindMount(diskFormatsHostDir, "/formats", isReadOnly: true)
-                .WithEnvironment("FORMATS__SOURCE__TYPE", "disk")
-                .WithEnvironment("FORMATS__SOURCE__PATH", "/formats")
-                .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "5");
-        }
-    }
-
     WithLocalTlsTrust(website, addS3Host: true);
 
     if (gameApiResource is not null) website.WithReferenceRelationship(gameApiResource);
     if (cardApiResource is not null) website.WithReferenceRelationship(cardApiResource);
-    if (s3App is not null && (usingS3Index || (s3Enabled && !hasValidPrivateFormats)))
-    {
-        website.WithReferenceRelationship(s3App.Resource);
-    }
-
-    websiteResource = website.Resource;
-    decksApp?.WithEnvironment("UNIQUES_SEARCH_API_URL", "http://altered-website:8080");
-    uniquesUiApp?.WithReferenceRelationship(websiteResource);
-    bgaApp?.WithReferenceRelationship(websiteResource);
-    deckApiApp?.WithReferenceRelationship(websiteResource);
-    cardApiApp?.WithReferenceRelationship(websiteResource);
+    if (uniquesApiResource is not null) website.WithReferenceRelationship(uniquesApiResource);
 
     websiteDb.WithParentRelationship(website.Resource);
 

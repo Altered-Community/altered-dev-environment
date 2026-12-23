@@ -43,14 +43,7 @@ http:
       service: altered-auth
 
     altered-website:
-      rule: "Host(`website.altered.local.gd`) && !PathPrefix(`/internal`)"
-      entryPoints:
-        - websecure
-      tls: {}
-      service: altered-website
-
-    altered-search:
-      rule: "Host(`search.altered.local.gd`) && (PathPrefix(`/api/v2`) || Path(`/internal/reload`) || Path(`/healthz/live`) || Path(`/healthz/ready`))"
+      rule: "Host(`website.altered.local.gd`)"
       entryPoints:
         - websecure
       tls: {}
@@ -85,6 +78,13 @@ http:
       middlewares:
         - altered-uniques-ui-host
       service: altered-uniques-ui
+
+    altered-uniques-api:
+      rule: "Host(`search.altered.local.gd`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: altered-uniques-api
 
     altered-deckapi:
       rule: "Host(`deckapi.altered.local.gd`)"
@@ -218,6 +218,11 @@ http:
       loadBalancer:
         servers:
           - url: "http://altered-uniques-ui:8004"
+
+    altered-uniques-api:
+      loadBalancer:
+        servers:
+          - url: "http://altered-uniques-api:8080"
 
     altered-deckapi:
       loadBalancer:
