@@ -55,11 +55,15 @@ while :; do
 done
 echo "[s3-init] SeaweedFS filer and S3 are reachable."
 
-# Ensure IAM identities are loaded in the filer and actively enforced by S3.
-ensure_iam() {
+iam_is_active() {
   probe_bad="$(wrong_key_status)"
   probe_ok="$(s3_curl -o /dev/null -w '%{http_code}' --connect-timeout 2 "${S3_URL}/" 2>/dev/null || echo "000")"
-  if [ "${probe_bad}" = "403" ] && [ "${probe_ok}" = "200" ]; then
+  [ "${probe_bad}" = "403" ] && [ "${probe_ok}" = "200" ]
+}
+
+# Ensure IAM identities are loaded in the filer and actively enforced by S3.
+ensure_iam() {
+  if iam_is_active; then
     echo "[s3-init] SeaweedFS IAM is already active and enforcing auth."
     return 0
   fi
@@ -109,9 +113,7 @@ EOF
 
   iam_attempt=1
   while [ "${iam_attempt}" -le 30 ]; do
-    probe_bad="$(wrong_key_status)"
-    probe_ok="$(s3_curl -o /dev/null -w '%{http_code}' --connect-timeout 2 "${S3_URL}/" 2>/dev/null || echo "000")"
-    if [ "${probe_bad}" = "403" ] && [ "${probe_ok}" = "200" ]; then
+    if iam_is_active; then
       echo "[s3-init] SeaweedFS IAM is now active (invalid key -> 403, valid key -> 200)."
       return 0
     fi
@@ -184,14 +186,13 @@ upload_file() {
 copy_if_missing() {
   src="$1"
   rel_key="$2"
+  [ -f "${src}" ] || return 0
   if object_exists "${rel_key}"; then
     return 0
   fi
-  if [ -f "${src}" ]; then
-    ct="$(content_type_for "${src}")"
-    echo "[s3-init] Seeding ${FORMATS_BUCKET}/${rel_key} from ${src}..."
-    upload_file "${src}" "${rel_key}" "${ct}"
-  fi
+  ct="$(content_type_for "${src}")"
+  echo "[s3-init] Seeding ${FORMATS_BUCKET}/${rel_key} from ${src}..."
+  upload_file "${src}" "${rel_key}" "${ct}"
 }
 
 seed_index_object() {

@@ -97,16 +97,14 @@ const string ArchivesBucket = "altered-gameapi-archives";
 const string CardApiStorageUrl = "http://altered-cardapi:8080/storage/public";
 var CardApiPublicStorageUrl = tlsEnabled ? "https://cardapi.altered.local.gd/storage/public" : "http://cardapi.altered.local.gd:8008/storage/public";
 var CardApiCdnPublicUrl = tlsEnabled ? "https://cardapi.altered.local.gd/storage/cdn" : "http://localhost:8008/storage/cdn";
-var formatsManifestUrl = s3Enabled
-    ? $"{S3InternalUrl}/{FormatsBucket}/manifest.json"
+const string ProdFormatsBucketUrl = "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud";
+var formatsBucketBaseUrl = s3Enabled
+    ? $"{S3InternalUrl}/{FormatsBucket}"
     : Enabled("cardapi")
-        ? $"{CardApiStorageUrl}/manifest.json"
-        : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/manifest.json";
-var deckfmtManifestUrl = s3Enabled
-    ? $"{S3InternalUrl}/{FormatsBucket}/deckfmt/manifest.json"
-    : Enabled("cardapi")
-        ? $"{CardApiStorageUrl}/deckfmt/manifest.json"
-        : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/deckfmt/manifest.json";
+        ? CardApiStorageUrl
+        : ProdFormatsBucketUrl;
+var formatsManifestUrl = $"{formatsBucketBaseUrl}/manifest.json";
+var deckfmtManifestUrl = $"{formatsBucketBaseUrl}/deckfmt/manifest.json";
 
 // altered-draft URL: automatic container alias when the local draft service is enabled;
 // otherwise points at the host's `make dev` (or appsettings.Local.json "AlteredDraftUrl").
@@ -140,7 +138,6 @@ if (tlsEnabled)
 // later services can WaitFor / add graph edges only when their dependency is enabled.
 IResourceBuilder<ContainerResource>? authApp = null;
 IResourceBuilder<ContainerResource>? decksApp = null;
-IResourceBuilder<ContainerResource>? collectionApp = null;
 IResourceBuilder<ContainerResource>? s3App = null;
 IResourceBuilder<ContainerResource>? s3InitApp = null;
 IResource? mailpitResource = null;
@@ -184,6 +181,79 @@ IResourceBuilder<T> WithLocalTlsTrust<T>(
         .WithEnvironment("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .WithEnvironment("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
         .WithEnvironment("NODE_EXTRA_CA_CERTS", "/etc/ssl/certs/altered-local-ca.crt");
+}
+
+(IResourceBuilder<PostgresServerResource> Server, IResourceBuilder<PostgresDatabaseResource> Db) AddServicePostgres(
+    string service,
+    string dbResourceName,
+    string databaseName,
+    string? userName = null,
+    string imageTag = PostgresImageTag)
+{
+    IResourceBuilder<ParameterResource>? userParam = userName is null
+        ? null
+        : builder.AddParameter($"altered-{service}-db-user", userName)
+            .WithInitialState(Hidden("Parameter"));
+    var passwordParam = builder.AddParameter($"altered-{service}-db-password", "altereddev", secret: true)
+        .WithInitialState(Hidden("Parameter"));
+    var pg = builder.AddPostgres($"altered-{service}-pg", userName: userParam, password: passwordParam)
+        .WithImageTag(imageTag)
+        .WithDataVolume($"altered-{service}-pg-data");
+    var db = pg.AddDatabase(dbResourceName, databaseName)
+        .WithInitialState(Hidden("Database"));
+    return (pg, db);
+}
+
+void WithS3Bucket(IResourceBuilder<ContainerResource> rb, string bucketConfigKey, string bucketName)
+{
+    rb.WithEnvironment($"Storage__Buckets__{bucketConfigKey}__Name", bucketName)
+      .WithEnvironment($"Storage__Buckets__{bucketConfigKey}__PublicUrl", $"{S3PublicUrl}/{bucketName}")
+      .WithEnvironment($"Storage__Buckets__{bucketConfigKey}__AccessKey", S3AccessKey)
+      .WithEnvironment($"Storage__Buckets__{bucketConfigKey}__SecretKey", S3SecretKey);
+}
+
+void WithCardApiPublicStorage(
+    IResourceBuilder<ContainerResource> rb,
+    bool includeCdnBackup = false,
+    bool waitForS3Init = false)
+{
+    if (s3Enabled)
+    {
+        // Omit Storage__Buckets__public__Directory so CardApi selects S3ObjectStore (SeaweedFS).
+        rb.WithEnvironment("Storage__Endpoint", S3InternalUrl)
+          .WithEnvironment("Storage__Region", S3Region);
+        WithS3Bucket(rb, "public", FormatsBucket);
+        if (includeCdnBackup)
+        {
+            WithS3Bucket(rb, "cdn-backup", CdnBackupBucket);
+        }
+        if (waitForS3Init && s3InitApp is not null)
+        {
+            rb.WaitForCompletion(s3InitApp);
+        }
+        if (s3App is not null)
+        {
+            rb.WithReferenceRelationship(s3App.Resource);
+        }
+    }
+    else
+    {
+        rb.WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
+          .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
+          .WithBindMount(cardApiPublicDir, "/data/public");
+    }
+}
+
+void WaitForFormatsSeed(
+    IResourceBuilder<ContainerResource> rb,
+    bool waitForLocalCardApi = true,
+    bool referenceCardApi = true)
+{
+    if (s3InitApp is not null) rb.WaitForCompletion(s3InitApp);
+    if (cardApiSeedApp is not null) rb.WaitForCompletion(cardApiSeedApp);
+    if (!s3Enabled && waitForLocalCardApi && cardApiApp is not null) rb.WaitFor(cardApiApp);
+    if (s3App is not null) rb.WithReferenceRelationship(s3App.Resource);
+    if (referenceCardApi && cardApiResource is not null) rb.WithReferenceRelationship(cardApiResource);
 }
 
 // ===========================================================================
@@ -272,15 +342,7 @@ if (Enabled("auth"))
 {
     var authRepo = Repo("AlteredAuth");
 
-    var authPgUser = builder.AddParameter("altered-auth-db-user", "keycloak")
-        .WithInitialState(Hidden("Parameter"));
-    var authPgPassword = builder.AddParameter("altered-auth-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var authPg = builder.AddPostgres("altered-auth-pg", userName: authPgUser, password: authPgPassword)
-        .WithImageTag("15")
-        .WithDataVolume("altered-auth-pg-data");
-    var authDb = authPg.AddDatabase("altered-auth-db", "keycloak")
-        .WithInitialState(Hidden("Database"));
+    var (authPg, authDb) = AddServicePostgres("auth", "altered-auth-db", "keycloak", userName: "keycloak", imageTag: "15");
 
     authApp = builder.AddDockerfile("altered-auth", Path.Combine(authRepo, "build"))
         .WithArgs("start", "--optimized", "--import-realm")
@@ -339,13 +401,7 @@ if (Enabled("decks"))
 {
     var decksRepo = Repo("altered-core-decks-api");
 
-    var decksPgPassword = builder.AddParameter("altered-decks-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var decksPg = builder.AddPostgres("altered-decks-pg", password: decksPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-decks-pg-data");
-    var decksDb = decksPg.AddDatabase("altered-deck", "altered_deck")
-        .WithInitialState(Hidden("Database"));
+    var (decksPg, decksDb) = AddServicePostgres("decks", "altered-deck", "altered_deck");
 
     const string decksDbUrl =
         "postgresql://postgres:altereddev@altered-decks-pg:5432/altered_deck?serverVersion=17&charset=utf8";
@@ -389,30 +445,13 @@ if (Enabled("decks"))
     decksApi.OnResourceReady(async (_, _, ct) =>
     {
         var connectionString = await decksDb.Resource.ConnectionStringExpression.GetValueAsync(ct);
-
-        const int maxAttempts = 10;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        await SeedAdminWithRetryAsync("decks", async token =>
         {
-            try
-            {
-                await using var conn = new NpgsqlConnection(connectionString);
-                await conn.OpenAsync(ct);
-                await using var cmd = new NpgsqlCommand(adminSeedSql, conn);
-                await cmd.ExecuteNonQueryAsync(ct);
-                Console.WriteLine("[altered] decks admin seed applied.");
-                return;
-            }
-            catch (Exception ex)
-            {
-                if (attempt == maxAttempts)
-                {
-                    Console.WriteLine($"[altered] decks admin seed FAILED after {maxAttempts} attempts ({ex.Message}).");
-                    return;
-                }
-                Console.WriteLine($"[altered] decks admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
-                await Task.Delay(TimeSpan.FromSeconds(3), ct);
-            }
-        }
+            await using var conn = new NpgsqlConnection(connectionString);
+            await conn.OpenAsync(token);
+            await using var cmd = new NpgsqlCommand(adminSeedSql, conn);
+            await cmd.ExecuteNonQueryAsync(token);
+        }, ct);
     });
 }
 
@@ -428,13 +467,7 @@ if (Enabled("cardapi"))
 {
     var cardApiRepo = Repo("CardApi");
 
-    var cardApiPgPassword = builder.AddParameter("altered-cardapi-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var cardApiPg = builder.AddPostgres("altered-cardapi-pg", password: cardApiPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-cardapi-pg-data");
-    var cardApiDb = cardApiPg.AddDatabase("altered-cardapi-db", "cardapi")
-        .WithInitialState(Hidden("Database"));
+    var (cardApiPg, cardApiDb) = AddServicePostgres("cardapi", "altered-cardapi-db", "cardapi");
     const string cardApiConnection = "Host=altered-cardapi-pg;Port=5432;Database=cardapi;Username=postgres;Password=altereddev";
 
     var cardApiMigrations = builder.AddDockerfile("altered-cardapi-migrations", cardApiRepo, "build/Dockerfile", stage: "migrations")
@@ -452,33 +485,7 @@ if (Enabled("cardapi"))
         .WaitFor(cardApiDb)
         .WaitForCompletion(cardApiMigrations);
 
-    if (s3Enabled)
-    {
-        // Omit Storage__Buckets__public__Directory so ReleaseSeed selects S3ObjectStore (SeaweedFS).
-        cardApiSeed
-            .WithEnvironment("Storage__Endpoint", S3InternalUrl)
-            .WithEnvironment("Storage__Region", S3Region)
-            .WithEnvironment("Storage__Buckets__public__Name", FormatsBucket)
-            .WithEnvironment("Storage__Buckets__public__PublicUrl", $"{S3PublicUrl}/{FormatsBucket}")
-            .WithEnvironment("Storage__Buckets__public__AccessKey", S3AccessKey)
-            .WithEnvironment("Storage__Buckets__public__SecretKey", S3SecretKey);
-
-        if (s3InitApp is not null)
-        {
-            cardApiSeed.WaitForCompletion(s3InitApp);
-        }
-        if (s3App is not null)
-        {
-            cardApiSeed.WithReferenceRelationship(s3App.Resource);
-        }
-    }
-    else
-    {
-        cardApiSeed
-            .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
-            .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
-            .WithBindMount(cardApiPublicDir, "/data/public");
-    }
+    WithCardApiPublicStorage(cardApiSeed, waitForS3Init: true);
 
     WithLocalTlsTrust(cardApiSeed, addS3Host: true, addAuthHost: false);
 
@@ -505,33 +512,7 @@ if (Enabled("cardapi"))
         .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/referentials" : "http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
         .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/formats" : "http://cardapi.altered.local.gd:8008/api/formats", "formats");
 
-    if (s3Enabled)
-    {
-        // Omit Storage__Buckets__public__Directory so CardApi selects S3ObjectStore (SeaweedFS).
-        cardApi
-            .WithEnvironment("Storage__Endpoint", S3InternalUrl)
-            .WithEnvironment("Storage__Region", S3Region)
-            .WithEnvironment("Storage__Buckets__public__Name", FormatsBucket)
-            .WithEnvironment("Storage__Buckets__public__PublicUrl", $"{S3PublicUrl}/{FormatsBucket}")
-            .WithEnvironment("Storage__Buckets__public__AccessKey", S3AccessKey)
-            .WithEnvironment("Storage__Buckets__public__SecretKey", S3SecretKey)
-            .WithEnvironment("Storage__Buckets__cdn-backup__Name", CdnBackupBucket)
-            .WithEnvironment("Storage__Buckets__cdn-backup__PublicUrl", $"{S3PublicUrl}/{CdnBackupBucket}")
-            .WithEnvironment("Storage__Buckets__cdn-backup__AccessKey", S3AccessKey)
-            .WithEnvironment("Storage__Buckets__cdn-backup__SecretKey", S3SecretKey);
-
-        if (s3App is not null)
-        {
-            cardApi.WithReferenceRelationship(s3App.Resource);
-        }
-    }
-    else
-    {
-        cardApi
-            .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
-            .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
-            .WithBindMount(cardApiPublicDir, "/data/public");
-    }
+    WithCardApiPublicStorage(cardApi, includeCdnBackup: true);
 
     WithLocalTlsTrust(cardApi, addS3Host: true);
 
@@ -564,13 +545,7 @@ if (Enabled("deckapi"))
 {
     var deckApiRepo = Repo("DeckApi");
 
-    var deckApiPgPassword = builder.AddParameter("altered-deckapi-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var deckApiPg = builder.AddPostgres("altered-deckapi-pg", password: deckApiPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-deckapi-pg-data");
-    var deckApiDb = deckApiPg.AddDatabase("altered-deckapi-db", "deckapi")
-        .WithInitialState(Hidden("Database"));
+    var (deckApiPg, deckApiDb) = AddServicePostgres("deckapi", "altered-deckapi-db", "deckapi");
     const string deckApiConnection = "Host=altered-deckapi-pg;Port=5432;Database=deckapi;Username=postgres;Password=altereddev";
 
     var deckApiMigrations = builder.AddDockerfile("altered-deckapi-migrations", deckApiRepo, "build/Dockerfile", stage: "migrations")
@@ -594,7 +569,7 @@ if (Enabled("deckapi"))
         .WithEnvironment("GameApi__ApiKey", "dev-gameapi-deckapi-key")
         .WithEnvironment("ApiKeys__Maintenance", "dev-maintenance-key")
         .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
-        .WithEnvironment("Formats__ConfigUrl", s3Enabled ? $"{S3InternalUrl}/{FormatsBucket}/deck-formats.json" : (Enabled("cardapi") ? $"{CardApiStorageUrl}/deck-formats.json" : ""))
+        .WithEnvironment("Formats__ConfigUrl", s3Enabled || Enabled("cardapi") ? $"{formatsBucketBaseUrl}/deck-formats.json" : "")
         .WithEnvironment("Formats__ManifestUrl", formatsManifestUrl)
         .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
         .WithEnvironment("Formats__ConfigRefreshSeconds", (s3Enabled || Enabled("cardapi")) ? "30" : "300")
@@ -607,12 +582,8 @@ if (Enabled("deckapi"))
     WithLocalTlsTrust(deckApi, addS3Host: true);
 
     if (authApp is not null) deckApi.WaitFor(authApp);
-    if (s3InitApp is not null) deckApi.WaitForCompletion(s3InitApp);
-    if (cardApiSeedApp is not null) deckApi.WaitForCompletion(cardApiSeedApp);
-    if (!s3Enabled && cardApiApp is not null) deckApi.WaitFor(cardApiApp);
+    WaitForFormatsSeed(deckApi);
     if (decksApp is not null) deckApi.WithReferenceRelationship(decksApp.Resource);
-    if (cardApiResource is not null) deckApi.WithReferenceRelationship(cardApiResource);
-    if (s3App is not null) deckApi.WithReferenceRelationship(s3App.Resource);
 
     deckApiPg.WithParentRelationship(deckApi.Resource);
     deckApiMigrations.WithParentRelationship(deckApi.Resource);
@@ -627,18 +598,13 @@ if (Enabled("deckapi"))
     deckApi.OnResourceReady(async (_, _, ct) =>
     {
         var connectionString = await deckApiDb.Resource.ConnectionStringExpression.GetValueAsync(ct);
-        try
+        await SeedAdminWithRetryAsync("deckapi", async token =>
         {
             await using var conn = new NpgsqlConnection(connectionString);
-            await conn.OpenAsync(ct);
+            await conn.OpenAsync(token);
             await using var cmd = new NpgsqlCommand(deckApiAdminSeedSql, conn);
-            await cmd.ExecuteNonQueryAsync(ct);
-            Console.WriteLine("[altered] deckapi admin seed applied.");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[altered] deckapi admin seed FAILED ({ex.Message}).");
-        }
+            await cmd.ExecuteNonQueryAsync(token);
+        }, ct, maxAttempts: 1);
     });
 }
 
@@ -650,18 +616,12 @@ if (Enabled("collection"))
 {
     var collectionRepo = Repo("altered-core-collection-api");
 
-    var collectionPgPassword = builder.AddParameter("altered-collection-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var collectionPg = builder.AddPostgres("altered-collection-pg", password: collectionPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-collection-pg-data");
-    var collectionDb = collectionPg.AddDatabase("altered-collection", "altered_collection")
-        .WithInitialState(Hidden("Database"));
+    var (collectionPg, collectionDb) = AddServicePostgres("collection", "altered-collection", "altered_collection");
 
     const string collectionDbUrl =
         "postgresql://postgres:altereddev@altered-collection-pg:5432/altered_collection?serverVersion=17&charset=utf8";
 
-    collectionApp = builder.AddDockerfile(
+    var collectionApi = builder.AddDockerfile(
             "altered-collection-api", Path.Combine(appHostDir, "collection"), "Dockerfile", stage: "frankenphp_dev")
         .WithBindMount(collectionRepo, "/app")
         .WithVolume("altered-collection-api-vendor", "/app/vendor")
@@ -686,8 +646,8 @@ if (Enabled("collection"))
         .WithReference(collectionDb)
         .WaitFor(collectionDb);
 
-    WithLocalTlsTrust(collectionApp);
-    collectionPg.WithParentRelationship(collectionApp.Resource);
+    WithLocalTlsTrust(collectionApi);
+    collectionPg.WithParentRelationship(collectionApi.Resource);
 }
 
 // ===========================================================================
@@ -700,13 +660,7 @@ if (Enabled("ownership"))
 {
     var ownershipRepo = Repo("AlteredOwnership");
 
-    var ownershipPgPassword = builder.AddParameter("altered-ownership-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var ownershipPg = builder.AddPostgres("altered-ownership-pg", password: ownershipPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-ownership-pg-data");
-    var ownershipDb = ownershipPg.AddDatabase("altered-ownership-db", "ownershipdb")
-        .WithInitialState(Hidden("Database"));
+    var (ownershipPg, ownershipDb) = AddServicePostgres("ownership", "altered-ownership-db", "ownershipdb");
     const string ownershipConnection = "Host=altered-ownership-pg;Port=5432;Database=ownershipdb;Username=postgres;Password=altereddev";
 
     var ownershipMigrations = builder.AddDockerfile("altered-ownership-migrations", ownershipRepo, "build/Dockerfile", stage: "migrations")
@@ -815,7 +769,7 @@ if (Enabled("uniques"))
         {
             indexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
                 ? customIndexUrl
-                : $"https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/{indexObject}";
+                : $"{ProdFormatsBucketUrl}/{indexObject}";
             reloadIntervalSecs = cardApiApp is null ? "300" : "15";
         }
 
@@ -873,18 +827,10 @@ if (Enabled("uniques"))
 
     WithLocalTlsTrust(uniquesApi, addS3Host: true, addAuthHost: false);
 
-    if (s3InitApp is not null)
-    {
-        uniquesApi.WaitForCompletion(s3InitApp).WithReferenceRelationship(s3App!.Resource);
-    }
-    if (cardApiSeedApp is not null)
-    {
-        uniquesApi.WaitForCompletion(cardApiSeedApp);
-    }
-    if (!s3Enabled && cardApiApp is not null && hostIndexPath is null && hasPublishedIndex)
-    {
-        uniquesApi.WaitFor(cardApiApp);
-    }
+    WaitForFormatsSeed(
+        uniquesApi,
+        waitForLocalCardApi: hostIndexPath is null && hasPublishedIndex,
+        referenceCardApi: false);
 
     uniquesApiResource = uniquesApi.Resource;
     decksApp?.WithEnvironment("UNIQUES_SEARCH_API_URL", searchUrl);
@@ -900,13 +846,7 @@ if (Enabled("uniques"))
 if (Enabled("uniques-ui"))
 {
     var uniquesUiRepo = SearchApiRepo();
-
-    var nmLock = Path.Combine(uniquesUiRepo, "demo-ui", "package-lock.json");
-    var nmTag = File.Exists(nmLock)
-        ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(nmLock)))[..8].ToLowerInvariant()
-        : "default";
-    var nmVolume = $"altered-uniques-ui-node-modules-{nmTag}";
-    PruneStaleVolumes("altered-uniques-ui-node-modules-", keep: nmVolume);
+    var nmVolume = LockfileVolume("altered-uniques-ui-node-modules-", Path.Combine(uniquesUiRepo, "demo-ui", "package-lock.json"));
 
     var uniquesUi = builder.AddDockerfile("altered-uniques-ui", Path.Combine(uniquesUiRepo, "demo-ui"), "docker/dev/Dockerfile")
         .WithBindMount(Path.Combine(uniquesUiRepo, "demo-ui"), "/app")
@@ -925,13 +865,7 @@ if (Enabled("bga"))
 {
     var bgaRepo = Repo("altered-bga-api");
 
-    var bgaPgPassword = builder.AddParameter("altered-bga-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var bgaPg = builder.AddPostgres("altered-bga-pg", password: bgaPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-bga-pg-data");
-    var bgaDb = bgaPg.AddDatabase("altered-bga-db", "bgadb")
-        .WithInitialState(Hidden("Database"));
+    var (bgaPg, bgaDb) = AddServicePostgres("bga", "altered-bga-db", "bgadb");
     const string bgaConnection = "Host=altered-bga-pg;Port=5432;Database=bgadb;Username=postgres;Password=altereddev";
 
     var bgaMigrations = builder.AddDockerfile("altered-bga-migrations", bgaRepo, "build/Dockerfile", stage: "migrations")
@@ -968,11 +902,7 @@ if (Enabled("bga"))
 
     WithLocalTlsTrust(bga);
 
-    if (s3InitApp is not null) bga.WaitForCompletion(s3InitApp);
-    if (cardApiSeedApp is not null) bga.WaitForCompletion(cardApiSeedApp);
-    if (!s3Enabled && cardApiApp is not null) bga.WaitFor(cardApiApp);
-    if (s3App is not null) bga.WithReferenceRelationship(s3App.Resource);
-    if (cardApiResource is not null) bga.WithReferenceRelationship(cardApiResource);
+    WaitForFormatsSeed(bga);
     if (authApp is not null) bga.WithReferenceRelationship(authApp.Resource);
     if (deckApiResource is not null) bga.WithReferenceRelationship(deckApiResource);
     if (decksApp is not null) bga.WithReferenceRelationship(decksApp.Resource);
@@ -991,15 +921,7 @@ if (Enabled("gameapi"))
 {
     var gameApiRepo = Repo("GameApi");
 
-    var gameApiPgUser = builder.AddParameter("altered-gameapi-db-user", "gameapi")
-        .WithInitialState(Hidden("Parameter"));
-    var gameApiPgPassword = builder.AddParameter("altered-gameapi-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var gameApiPg = builder.AddPostgres("altered-gameapi-pg", userName: gameApiPgUser, password: gameApiPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-gameapi-pg-data");
-    var gameApiDb = gameApiPg.AddDatabase("altered-gameapi-db", "gameapi")
-        .WithInitialState(Hidden("Database"));
+    var (gameApiPg, gameApiDb) = AddServicePostgres("gameapi", "altered-gameapi-db", "gameapi", userName: "gameapi");
     const string gameApiConnection = "Host=altered-gameapi-pg;Port=5432;Database=gameapi;Username=gameapi;Password=altereddev";
 
     var gameApiMigrations = builder.AddDockerfile("altered-gameapi-migrations", gameApiRepo, "build/Dockerfile", stage: "migrations")
@@ -1037,19 +959,14 @@ if (Enabled("gameapi"))
             .WithEnvironment("Archives__S3__Bucket", ArchivesBucket)
             .WithEnvironment("Archives__S3__AccessKey", S3AccessKey)
             .WithEnvironment("Archives__S3__SecretKey", S3SecretKey);
-
-        if (s3InitApp is not null) gameApi.WaitForCompletion(s3InitApp);
-        if (s3App is not null) gameApi.WithReferenceRelationship(s3App.Resource);
     }
 
-    if (cardApiSeedApp is not null) gameApi.WaitForCompletion(cardApiSeedApp);
-    if (!s3Enabled && cardApiApp is not null) gameApi.WaitFor(cardApiApp);
+    WaitForFormatsSeed(gameApi);
 
     WithLocalTlsTrust(gameApi);
 
     if (authApp is not null) gameApi.WaitFor(authApp);
     if (bgaResource is not null) gameApi.WithReferenceRelationship(bgaResource);
-    if (cardApiResource is not null) gameApi.WithReferenceRelationship(cardApiResource);
 
     gameApiPg.WithParentRelationship(gameApi.Resource);
     gameApiMigrations.WithParentRelationship(gameApi.Resource);
@@ -1088,19 +1005,8 @@ if (Enabled("website"))
             isReadOnly: true)
         .WithDataVolume("altered-website-mysql-data");
 
-    var frontendLock = Path.Combine(websiteRepo, "frontend", "package-lock.json");
-    var frontendNmTag = File.Exists(frontendLock)
-        ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(frontendLock)))[..8].ToLowerInvariant()
-        : "default";
-    var frontendNmVolume = $"altered-website-frontend-node-modules-{frontendNmTag}";
-    PruneStaleVolumes("altered-website-frontend-node-modules-", keep: frontendNmVolume);
-
-    var cardRendererLock = Path.Combine(websiteRepo, "shared", "card-renderer", "package-lock.json");
-    var cardRendererNmTag = File.Exists(cardRendererLock)
-        ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(cardRendererLock)))[..8].ToLowerInvariant()
-        : "default";
-    var cardRendererNmVolume = $"altered-website-card-renderer-node-modules-{cardRendererNmTag}";
-    PruneStaleVolumes("altered-website-card-renderer-node-modules-", keep: cardRendererNmVolume);
+    var frontendNmVolume = LockfileVolume("altered-website-frontend-node-modules-", Path.Combine(websiteRepo, "frontend", "package-lock.json"));
+    var cardRendererNmVolume = LockfileVolume("altered-website-card-renderer-node-modules-", Path.Combine(websiteRepo, "shared", "card-renderer", "package-lock.json"));
 
     var websiteEncryptionKey = builder.Configuration["Website:EncryptionKey"]
         ?? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("altered-local-dev-encryption-key"))).ToLowerInvariant();
@@ -1205,30 +1111,13 @@ if (Enabled("website"))
     {
         var connectionString = await websiteDb.Resource.ConnectionStringExpression.GetValueAsync(ct)
             + ";Database=alteredcore";
-
-        const int maxAttempts = 10;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        await SeedAdminWithRetryAsync("website", async token =>
         {
-            try
-            {
-                await using var conn = new MySqlConnection(connectionString);
-                await conn.OpenAsync(ct);
-                await using var cmd = new MySqlCommand(websiteAdminSeedSql, conn);
-                await cmd.ExecuteNonQueryAsync(ct);
-                Console.WriteLine("[altered] website admin seed applied.");
-                return;
-            }
-            catch (Exception ex)
-            {
-                if (attempt == maxAttempts)
-                {
-                    Console.WriteLine($"[altered] website admin seed FAILED after {maxAttempts} attempts ({ex.Message}).");
-                    return;
-                }
-                Console.WriteLine($"[altered] website admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
-                await Task.Delay(TimeSpan.FromSeconds(3), ct);
-            }
-        }
+            await using var conn = new MySqlConnection(connectionString);
+            await conn.OpenAsync(token);
+            await using var cmd = new MySqlCommand(websiteAdminSeedSql, conn);
+            await cmd.ExecuteNonQueryAsync(token);
+        }, ct);
     });
 }
 
@@ -1313,15 +1202,7 @@ if (Enabled("access"))
     var accessRepo = Repo("AlteredAccess");
     var accessPublicUrl = tlsEnabled ? "https://access.altered.local.gd" : "http://localhost:8011";
 
-    var accessPgUser = builder.AddParameter("altered-access-db-user", "access")
-        .WithInitialState(Hidden("Parameter"));
-    var accessPgPassword = builder.AddParameter("altered-access-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var accessPg = builder.AddPostgres("altered-access-pg", userName: accessPgUser, password: accessPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-access-pg-data");
-    var accessDb = accessPg.AddDatabase("altered-access-db", "access")
-        .WithInitialState(Hidden("Database"));
+    var (accessPg, accessDb) = AddServicePostgres("access", "altered-access-db", "access", userName: "access");
     const string accessConnection = "Host=altered-access-pg;Port=5432;Database=access;Username=access;Password=altereddev";
 
     var access = builder.AddDockerfile("altered-access", accessRepo, "Dockerfile")
@@ -1353,15 +1234,7 @@ if (Enabled("tumult"))
     const string tumultReplayListKey = "dev-tumult-replay-list-key";
     const string tumultLobbyKey = "dev-tumult-lobby-key";
 
-    var tumultPgUser = builder.AddParameter("altered-tumult-db-user", "tumult")
-        .WithInitialState(Hidden("Parameter"));
-    var tumultPgPassword = builder.AddParameter("altered-tumult-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var tumultPg = builder.AddPostgres("altered-tumult-pg", userName: tumultPgUser, password: tumultPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-tumult-pg-data");
-    var tumultDb = tumultPg.AddDatabase("altered-tumult-db", "tumult")
-        .WithInitialState(Hidden("Database"));
+    var (tumultPg, tumultDb) = AddServicePostgres("tumult", "altered-tumult-db", "tumult", userName: "tumult");
 
     var tumultEngine = builder.AddDockerfile(
             "altered-tumult-engine", Path.Combine(tumultRepo, "GameEngine"), "nextgen-rust/Dockerfile")
@@ -1440,15 +1313,7 @@ if (Enabled("newsletter"))
     var newsletterOpsDir = Path.Combine(alteredOpsRepo, "sync-with-servers", "services", "newsletter");
     var newsletterPublicUrl = tlsEnabled ? "https://newsletter.altered.local.gd" : "http://localhost:8013";
 
-    var newsletterPgUser = builder.AddParameter("altered-newsletter-db-user", "listmonk")
-        .WithInitialState(Hidden("Parameter"));
-    var newsletterPgPassword = builder.AddParameter("altered-newsletter-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var newsletterPg = builder.AddPostgres("altered-newsletter-pg", userName: newsletterPgUser, password: newsletterPgPassword)
-        .WithImageTag("17-alpine")
-        .WithDataVolume("altered-newsletter-pg-data");
-    var newsletterDb = newsletterPg.AddDatabase("altered-newsletter-db", "listmonk")
-        .WithInitialState(Hidden("Database"));
+    var (newsletterPg, newsletterDb) = AddServicePostgres("newsletter", "altered-newsletter-db", "listmonk", userName: "listmonk", imageTag: "17-alpine");
 
     var newsletter = builder.AddContainer("altered-newsletter", "listmonk/listmonk", "v6.2.0")
         .WithEntrypoint("sh")
@@ -1762,35 +1627,51 @@ static (int ExitCode, string StdOut) RunCommand(string fileName, params string[]
 }
 
 // Resolves SearchApi with legacy uniques-search-api fallback so existing checkouts/configs keep working.
-string SearchApiRepo()
+string SearchApiRepo() =>
+    TryConfiguredRepo("SearchApi")
+    ?? TryConfiguredRepo("uniques-search-api")
+    ?? TryLocalRepo("SearchApi")
+    ?? TryLocalRepo("uniques-search-api")
+    ?? Repo("SearchApi");
+
+// Returns a hashed Linux named volume for a package-lock.json and prunes stale volumes with the same prefix.
+static string LockfileVolume(string volumePrefix, string lockfilePath)
 {
-    if (builder.Configuration["RepoPaths:SearchApi"] is { Length: > 0 } searchPath)
-    {
-        if (!Directory.Exists(searchPath)) throw new InvalidOperationException($"RepoPaths:SearchApi '{searchPath}' does not exist.");
-        return searchPath;
-    }
+    var tag = File.Exists(lockfilePath)
+        ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(lockfilePath)))[..8].ToLowerInvariant()
+        : "default";
+    var volume = $"{volumePrefix}{tag}";
+    PruneStaleVolumes(volumePrefix, keep: volume);
+    return volume;
+}
 
-    if (builder.Configuration["RepoPaths:uniques-search-api"] is { Length: > 0 } legacyPath)
+// Runs a database admin seed action with bounded retries so transient startup races do not fail bootstrap.
+static async Task SeedAdminWithRetryAsync(
+    string label,
+    Func<CancellationToken, Task> executeAsync,
+    CancellationToken ct,
+    int maxAttempts = 10)
+{
+    for (var attempt = 1; attempt <= maxAttempts; attempt++)
     {
-        if (!Directory.Exists(legacyPath)) throw new InvalidOperationException($"RepoPaths:uniques-search-api '{legacyPath}' does not exist.");
-        return legacyPath;
+        try
+        {
+            await executeAsync(ct);
+            Console.WriteLine($"[altered] {label} admin seed applied.");
+            return;
+        }
+        catch (Exception ex)
+        {
+            if (attempt == maxAttempts)
+            {
+                var suffix = maxAttempts == 1 ? "" : $" after {maxAttempts} attempts";
+                Console.WriteLine($"[altered] {label} admin seed FAILED{suffix} ({ex.Message}).");
+                return;
+            }
+            Console.WriteLine($"[altered] {label} admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+        }
     }
-
-    var searchDir = Path.Combine(reposDir, "SearchApi");
-    if (Directory.Exists(searchDir))
-    {
-        UnshallowIfNeeded("SearchApi", searchDir);
-        return searchDir;
-    }
-
-    var legacyDir = Path.Combine(reposDir, "uniques-search-api");
-    if (Directory.Exists(legacyDir))
-    {
-        UnshallowIfNeeded("uniques-search-api", legacyDir);
-        return legacyDir;
-    }
-
-    return Repo("SearchApi");
 }
 
 // Best-effort cleanup: remove docker volumes whose name starts with `prefix` except `keep`.
@@ -1798,28 +1679,15 @@ static void PruneStaleVolumes(string prefix, string keep)
 {
     try
     {
-        using var list = Process.Start(new ProcessStartInfo("docker", $"volume ls -q --filter name={prefix}")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        });
-        if (list is null) return;
-        var names = list.StandardOutput.ReadToEnd();
-        list.WaitForExit();
+        var (listCode, names) = RunCommand("docker", "volume", "ls", "-q", "--filter", $"name={prefix}");
+        if (listCode != 0) return;
         foreach (var name in names.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (name == keep || !name.StartsWith(prefix)) continue;
+            if (name == keep || !name.StartsWith(prefix, StringComparison.Ordinal)) continue;
             try
             {
-                using var rm = Process.Start(new ProcessStartInfo("docker", $"volume rm {name}")
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                });
-                rm?.WaitForExit();
-                if (rm?.ExitCode == 0) Console.WriteLine($"[altered] pruned stale node_modules volume {name}");
+                var (rmCode, _) = RunCommand("docker", "volume", "rm", name);
+                if (rmCode == 0) Console.WriteLine($"[altered] pruned stale node_modules volume {name}");
             }
             catch { /* in use or already gone — ignore */ }
         }
@@ -1831,8 +1699,7 @@ static void PruneStaleVolumes(string prefix, string keep)
 static CustomResourceSnapshot Hidden(string resourceType) =>
     new() { ResourceType = resourceType, Properties = [], IsHidden = true };
 
-// Resolve a repo path (RepoPaths:<name> first), cloning it from GitHub if the local checkout is missing.
-string Repo(string name)
+string? TryConfiguredRepo(string name)
 {
     if (builder.Configuration[$"RepoPaths:{name}"] is { Length: > 0 } custom)
     {
@@ -1840,6 +1707,11 @@ string Repo(string name)
         return custom;
     }
 
+    return null;
+}
+
+string? TryLocalRepo(string name)
+{
     var path = Path.Combine(reposDir, name);
     if (Directory.Exists(path))
     {
@@ -1847,6 +1719,18 @@ string Repo(string name)
         return path;
     }
 
+    return null;
+}
+
+// Resolve a repo path (RepoPaths:<name> first), cloning it from GitHub if the local checkout is missing.
+string Repo(string name)
+{
+    if ((TryConfiguredRepo(name) ?? TryLocalRepo(name)) is { } existing)
+    {
+        return existing;
+    }
+
+    var path = Path.Combine(reposDir, name);
     if (!repoUrls.TryGetValue(name, out var url))
     {
         throw new InvalidOperationException($"Unknown repo '{name}' and no local checkout at {path}.");
