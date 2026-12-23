@@ -74,8 +74,8 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 **`altered-website` dev container contract (`alteredcore-website/docker/dev/Dockerfile`):**
 - Built from `alteredcore-website/docker/dev/Dockerfile` (Rust + Angular 22). It calls `SearchApi` over HTTP and never needs its checkout.
 - Bind mount: `alteredcore-website` → `/workspace/alteredcore-website` (rw).
-- Persistent volumes: `altered-website-cargo-target` → `/workspace/alteredcore-website/backend/server/target`, `altered-website-frontend-node-modules-<hash>` → `/workspace/alteredcore-website/frontend/node_modules`.
-- Configured 100% via environment variables matching `alteredcore-website/backend/server/src/config.rs` (no `config.local.php`). Listens on `:8080` (`GET /healthz/live` healthcheck; `GET /healthz/ready` also checks MySQL).
+- Persistent volumes: `altered-website-cargo-target` → `/workspace/alteredcore-website/backend/server/target`, `altered-website-frontend-node-modules-<hash>` → `/workspace/alteredcore-website/frontend/node_modules`, `altered-website-card-renderer-node-modules-<hash>` → `/workspace/alteredcore-website/shared/card-renderer/node_modules`.
+- Configured 100% via environment variables matching `alteredcore-website/backend/server/src/config.rs` (no `config.local.php`). Listens on `:8080` (`GET /healthz/ready` healthcheck verifies MySQL; `GET /healthz/live` is liveness-only).
 
 **`altered-uniques-api` dev container contract (`SearchApi/docker/dev/Dockerfile`):**
 - Bind mount: `SearchApi` → `/app` (rw); runs `cargo run -p uniques-http-api --release`.

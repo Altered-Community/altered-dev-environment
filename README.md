@@ -75,6 +75,7 @@ When `Tls:Enabled` is `true` (default in `appsettings.json`), `apphost.cs` gener
 **Container CA trust:** `WithLocalTlsTrust` bind-mounts `ca-bundle.crt` to `/etc/ssl/certs/ca-certificates.crt` and `ca.crt` to `/etc/ssl/certs/altered-local-ca.crt` (read-only), sets `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS`, and adds `--add-host auth.altered.local.gd:host-gateway` (plus `s3.altered.local.gd:host-gateway` where needed) so containers reach Traefik over the host gateway at the same URL the browser uses.
 
 **Traefik routing:** `altered-traefik` (`traefik:v3.6`) mounts [traefik/dynamic.yml](traefik/dynamic.yml) and `.data/tls/` read-only, terminates TLS on `:443`, redirects `:80` to HTTPS, and routes each `*.altered.local.gd` hostname to the corresponding Aspire container alias (`passHostHeader: true` for SigV4 S3 signing). Special routes:
+- `search.altered.local.gd` blocks `/internal/*` externally (``!PathPrefix(`/internal`)``); CardApi reaches `http://altered-uniques-api:8080/internal/reload` on the internal Docker network.
 - `draft.altered.local.gd/realtime` rewrites `^/realtime/v1/(.*)` to `/socket/$1` and sets `Host: altered-draft` for `supabase/realtime`.
 - `uniques-ui.altered.local.gd` rewrites `Host: localhost` because Vite's dev server allowlist does not include `*.local.gd`.
 
@@ -91,7 +92,7 @@ When `Tls:Enabled` is `true` (default in `appsettings.json`), `apphost.cs` gener
   - `altered-reunion-formats` — **public read/list** (`manifest.json`, format pools, `deck-formats.json`, `deckfmt/`, `search/full_index.tar.zst` + `version.json`).
   - `altered-cdn-backup` — **private** (CardApi CDN backups).
   - `altered-gameapi-archives` — **private** (GameApi archives).
-- **Seed behavior:** `altered-s3-init` seeds from `.data/cardapi/public` (mounted read-only as `/seed-public`) if present; otherwise it fetches `search/full_index.tar.zst` (+ `version.json`) once from prod Scaleway S3 and seeds an empty `manifest.json` (`[]`) so `SearchApi` boots cleanly without 404s.
+- **Seed behavior:** `altered-s3-init` seeds from `.data/cardapi/public` (mounted read-only as `/seed-public`, including versioned `search/nonunique-*.tar.zst` and `search/full_index-*.tar.zst` archives) if present; otherwise it fetches `search/full_index.tar.zst` (+ `version.json`) once from prod Scaleway S3. When `cardapi` is enabled, `altered-s3-init` leaves `manifest.json` absent on a fresh bucket so `altered-cardapi-seed` publishes the real format pools, `manifest.json`, and `deck-formats.json` directly into SeaweedFS (falling back to an empty `[]` `manifest.json` only when `cardapi` is disabled).
 - **SearchApi hot-reload:** when `S3:Enabled=true`, `altered-uniques-api` reads its index and formats from this bucket (`INDEX__SOURCE=http`, `FORMATS__SOURCE__TYPE=http`), unless `Uniques:IndexPath` or `Uniques:FormatsDirectory` replaces one of them. CardApi publishes new formats, full indexes and overlays (`search/nonunique.tar.zst`, the card changes between two full indexes) to SeaweedFS, then calls `POST /internal/reload` with `dev-reload-key`; `SearchApi` also polls every 15 s. Nothing needs an AppHost restart.
 
 Toggle with `"S3": { "Enabled": false }` in `appsettings.Local.json` to fall back to CardApi's local `.data/cardapi/public` directory and disk formats (`FORMATS__SOURCE__TYPE=disk`).

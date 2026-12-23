@@ -43,7 +43,7 @@ http:
       service: altered-auth
 
     altered-website:
-      rule: "Host(`website.altered.local.gd`)"
+      rule: "Host(`website.altered.local.gd`) && !PathPrefix(`/internal`)"
       entryPoints:
         - websecure
       tls: {}
@@ -80,7 +80,7 @@ http:
       service: altered-uniques-ui
 
     altered-uniques-api:
-      rule: "Host(`search.altered.local.gd`)"
+      rule: "Host(`search.altered.local.gd`) && !PathPrefix(`/internal`)"
       entryPoints:
         - websecure
       tls: {}

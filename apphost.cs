@@ -102,6 +102,11 @@ var formatsManifestUrl = s3Enabled
     : Enabled("cardapi")
         ? $"{CardApiStorageUrl}/manifest.json"
         : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/manifest.json";
+var deckfmtManifestUrl = s3Enabled
+    ? $"{S3InternalUrl}/{FormatsBucket}/deckfmt/manifest.json"
+    : Enabled("cardapi")
+        ? $"{CardApiStorageUrl}/deckfmt/manifest.json"
+        : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/deckfmt/manifest.json";
 
 // altered-draft URL: automatic container alias when the local draft service is enabled;
 // otherwise points at the host's `make dev` (or appsettings.Local.json "AlteredDraftUrl").
@@ -141,6 +146,7 @@ IResourceBuilder<ContainerResource>? s3InitApp = null;
 IResource? mailpitResource = null;
 IResource? cardApiResource = null;
 IResourceBuilder<ContainerResource>? cardApiApp = null;
+IResourceBuilder<ContainerResource>? cardApiSeedApp = null;
 IResource? deckApiResource = null;
 IResourceBuilder<ContainerResource>? deckApiApp = null;
 IResource? uniquesApiResource = null;
@@ -232,6 +238,7 @@ if (s3Enabled)
         .WithEnvironment("S3_SECRET_KEY", S3SecretKey)
         .WithEnvironment("S3_REGION", S3Region)
         .WithEnvironment("SEED_PUBLIC_DIR", "/seed-public")
+        .WithEnvironment("CARDAPI_ENABLED", Enabled("cardapi") ? "true" : "false")
         .WaitFor(s3App);
 
     s3InitApp.WithParentRelationship(s3App.Resource);
@@ -442,15 +449,38 @@ if (Enabled("cardapi"))
         .WithEnvironment("ConnectionStrings__cards", cardApiConnection)
         .WithEnvironment("CardsData__Directory", "/data/cardsdata")
         .WithVolume("altered-cardapi-cardsdata", "/data/cardsdata")
-        .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
-        .WithBindMount(cardApiPublicDir, "/data/public")
         .WaitFor(cardApiDb)
         .WaitForCompletion(cardApiMigrations);
 
-    if (s3InitApp is not null)
+    if (s3Enabled)
     {
-        cardApiSeed.WaitForCompletion(s3InitApp);
+        // Omit Storage__Buckets__public__Directory so ReleaseSeed selects S3ObjectStore (SeaweedFS).
+        cardApiSeed
+            .WithEnvironment("Storage__Endpoint", S3InternalUrl)
+            .WithEnvironment("Storage__Region", S3Region)
+            .WithEnvironment("Storage__Buckets__public__Name", FormatsBucket)
+            .WithEnvironment("Storage__Buckets__public__PublicUrl", $"{S3PublicUrl}/{FormatsBucket}")
+            .WithEnvironment("Storage__Buckets__public__AccessKey", S3AccessKey)
+            .WithEnvironment("Storage__Buckets__public__SecretKey", S3SecretKey);
+
+        if (s3InitApp is not null)
+        {
+            cardApiSeed.WaitForCompletion(s3InitApp);
+        }
+        if (s3App is not null)
+        {
+            cardApiSeed.WithReferenceRelationship(s3App.Resource);
+        }
     }
+    else
+    {
+        cardApiSeed
+            .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
+            .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
+            .WithBindMount(cardApiPublicDir, "/data/public");
+    }
+
+    WithLocalTlsTrust(cardApiSeed, addS3Host: true, addAuthHost: false);
 
     var cardApi = builder.AddDockerfile("altered-cardapi", cardApiRepo, "build/Dockerfile", stage: "app")
         .WithHttpEndpoint(port: 8008, targetPort: 8080, name: "http")
@@ -518,6 +548,7 @@ if (Enabled("cardapi"))
     cardApiSeed.WithParentRelationship(cardApi.Resource);
     cardApiResource = cardApi.Resource;
     cardApiApp = cardApi;
+    cardApiSeedApp = cardApiSeed;
 
     var publishedIndex = File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst"));
     var publishedFormats = File.Exists(Path.Combine(cardApiPublicDir, "manifest.json"));
@@ -565,7 +596,7 @@ if (Enabled("deckapi"))
         .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
         .WithEnvironment("Formats__ConfigUrl", s3Enabled ? $"{S3InternalUrl}/{FormatsBucket}/deck-formats.json" : (Enabled("cardapi") ? $"{CardApiStorageUrl}/deck-formats.json" : ""))
         .WithEnvironment("Formats__ManifestUrl", formatsManifestUrl)
-        .WithEnvironment("Deckfmt__ManifestUrl", formatsManifestUrl)
+        .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
         .WithEnvironment("Formats__ConfigRefreshSeconds", (s3Enabled || Enabled("cardapi")) ? "30" : "300")
         .WithReference(deckApiDb)
         .WaitFor(deckApiDb)
@@ -576,6 +607,9 @@ if (Enabled("deckapi"))
     WithLocalTlsTrust(deckApi, addS3Host: true);
 
     if (authApp is not null) deckApi.WaitFor(authApp);
+    if (s3InitApp is not null) deckApi.WaitForCompletion(s3InitApp);
+    if (cardApiSeedApp is not null) deckApi.WaitForCompletion(cardApiSeedApp);
+    if (!s3Enabled && cardApiApp is not null) deckApi.WaitFor(cardApiApp);
     if (decksApp is not null) deckApi.WithReferenceRelationship(decksApp.Resource);
     if (cardApiResource is not null) deckApi.WithReferenceRelationship(cardApiResource);
     if (s3App is not null) deckApi.WithReferenceRelationship(s3App.Resource);
@@ -843,7 +877,11 @@ if (Enabled("uniques"))
     {
         uniquesApi.WaitForCompletion(s3InitApp).WithReferenceRelationship(s3App!.Resource);
     }
-    else if (cardApiApp is not null && hostIndexPath is null && hasPublishedIndex)
+    if (cardApiSeedApp is not null)
+    {
+        uniquesApi.WaitForCompletion(cardApiSeedApp);
+    }
+    if (!s3Enabled && cardApiApp is not null && hostIndexPath is null && hasPublishedIndex)
     {
         uniquesApi.WaitFor(cardApiApp);
     }
@@ -919,7 +957,7 @@ if (Enabled("bga"))
         .WithEnvironment("KeycloakAdmin__Realm", "players")
         .WithEnvironment("KeycloakAdmin__ClientId", "players-readonly-svc")
         .WithEnvironment("KeycloakAdmin__ClientSecret", "dev-players-readonly-svc-secret")
-        .WithEnvironment("Deckfmt__ManifestUrl", formatsManifestUrl)
+        .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
         .WithEnvironment("ApiKeys__EndGame", "dev-endgame-key")
         .WithEnvironment("ApiKeys__Ownership", "dev-ownership-key")
         .WithEnvironment("ApiKeys__GameSync", "dev-gamesync-key")
@@ -930,6 +968,11 @@ if (Enabled("bga"))
 
     WithLocalTlsTrust(bga);
 
+    if (s3InitApp is not null) bga.WaitForCompletion(s3InitApp);
+    if (cardApiSeedApp is not null) bga.WaitForCompletion(cardApiSeedApp);
+    if (!s3Enabled && cardApiApp is not null) bga.WaitFor(cardApiApp);
+    if (s3App is not null) bga.WithReferenceRelationship(s3App.Resource);
+    if (cardApiResource is not null) bga.WithReferenceRelationship(cardApiResource);
     if (authApp is not null) bga.WithReferenceRelationship(authApp.Resource);
     if (deckApiResource is not null) bga.WithReferenceRelationship(deckApiResource);
     if (decksApp is not null) bga.WithReferenceRelationship(decksApp.Resource);
@@ -979,7 +1022,7 @@ if (Enabled("gameapi"))
         .WithEnvironment("ApiKeys__DeckApi", "dev-gameapi-deckapi-key")
         .WithEnvironment("ApiKeys__GameServer", "dev-gameserver-key")
         .WithEnvironment("ApiKeys__Lobby", "dev-lobby-key")
-        .WithEnvironment("Deckfmt__ManifestUrl", formatsManifestUrl)
+        .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
         .WaitFor(gameApiDb)
         .WaitForCompletion(gameApiMigrations)
         .WithHttpHealthCheck("/healthz")
@@ -998,6 +1041,9 @@ if (Enabled("gameapi"))
         if (s3InitApp is not null) gameApi.WaitForCompletion(s3InitApp);
         if (s3App is not null) gameApi.WithReferenceRelationship(s3App.Resource);
     }
+
+    if (cardApiSeedApp is not null) gameApi.WaitForCompletion(cardApiSeedApp);
+    if (!s3Enabled && cardApiApp is not null) gameApi.WaitFor(cardApiApp);
 
     WithLocalTlsTrust(gameApi);
 
@@ -1018,8 +1064,9 @@ if (Enabled("gameapi"))
 //   - Build context: `alteredcore-website/docker/dev`
 //   - Bind mount at runtime: /workspace/alteredcore-website (read-write checkout)
 //   - Persistent volumes:
-//       altered-website-cargo-target                -> /workspace/alteredcore-website/backend/server/target
-//       altered-website-frontend-node-modules-<tag> -> /workspace/alteredcore-website/frontend/node_modules
+//       altered-website-cargo-target                      -> /workspace/alteredcore-website/backend/server/target
+//       altered-website-frontend-node-modules-<tag>       -> /workspace/alteredcore-website/frontend/node_modules
+//       altered-website-card-renderer-node-modules-<tag>  -> /workspace/alteredcore-website/shared/card-renderer/node_modules
 //   - Listens on PORT=8080 (`GET /healthz/live`, `GET /healthz/ready`, `/`, `/api/v1/*`, `/api/*`).
 // ===========================================================================
 if (Enabled("website"))
@@ -1048,14 +1095,22 @@ if (Enabled("website"))
     var frontendNmVolume = $"altered-website-frontend-node-modules-{frontendNmTag}";
     PruneStaleVolumes("altered-website-frontend-node-modules-", keep: frontendNmVolume);
 
+    var cardRendererLock = Path.Combine(websiteRepo, "shared", "card-renderer", "package-lock.json");
+    var cardRendererNmTag = File.Exists(cardRendererLock)
+        ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(cardRendererLock)))[..8].ToLowerInvariant()
+        : "default";
+    var cardRendererNmVolume = $"altered-website-card-renderer-node-modules-{cardRendererNmTag}";
+    PruneStaleVolumes("altered-website-card-renderer-node-modules-", keep: cardRendererNmVolume);
+
     var websiteEncryptionKey = builder.Configuration["Website:EncryptionKey"]
         ?? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("altered-local-dev-encryption-key"))).ToLowerInvariant();
     var website = builder.AddDockerfile("altered-website", Path.Combine(websiteRepo, "docker", "dev"))
         .WithBindMount(websiteRepo, "/workspace/alteredcore-website")
         .WithVolume("altered-website-cargo-target", "/workspace/alteredcore-website/backend/server/target")
         .WithVolume(frontendNmVolume, "/workspace/alteredcore-website/frontend/node_modules")
+        .WithVolume(cardRendererNmVolume, "/workspace/alteredcore-website/shared/card-renderer/node_modules")
         .WithHttpEndpoint(port: 18181, targetPort: 8080, name: "http")
-        .WithHttpHealthCheck("/healthz/live", endpointName: "http")
+        .WithHttpHealthCheck("/healthz/ready", endpointName: "http")
         .WithEnvironment("BIND_ADDR", "0.0.0.0")
         .WithEnvironment("PORT", "8080")
         .WithEnvironment("AC_SITE_ROOT", "/workspace/alteredcore-website")

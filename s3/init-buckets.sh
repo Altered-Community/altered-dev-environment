@@ -19,6 +19,7 @@ S3_SECRET_KEY="${S3_SECRET_KEY:-altereddevsecret}"
 S3_REGION="${S3_REGION:-fr-par}"
 S3_CONFIG_FILE="${S3_CONFIG_FILE:-/etc/s3.json}"
 SEED_DIR="${SEED_PUBLIC_DIR:-/seed-public}"
+CARDAPI_ENABLED="${CARDAPI_ENABLED:-false}"
 
 FORMATS_BUCKET="altered-reunion-formats"
 CDN_BACKUP_BUCKET="altered-cdn-backup"
@@ -148,6 +149,17 @@ object_exists() {
   [ "${code}" = "200" ]
 }
 
+is_empty_manifest_in_s3() {
+  body="$(s3_curl "${S3_URL}/${FORMATS_BUCKET}/manifest.json" 2>/dev/null | tr -d ' \t\r\n' || true)"
+  [ "${body}" = "[]" ]
+}
+
+is_nonempty_local_manifest() {
+  [ -f "$1" ] || return 1
+  body="$(tr -d ' \t\r\n' < "$1")"
+  [ -n "${body}" ] && [ "${body}" != "[]" ]
+}
+
 content_type_for() {
   case "$1" in
     *.json) echo "application/json" ;;
@@ -223,31 +235,24 @@ ensure_bucket "${CDN_BACKUP_BUCKET}"
 ensure_bucket "${GAMEAPI_ARCHIVES_BUCKET}"
 
 # Seed search index (local CardApi output preferred; prod S3 fallback once).
+# Copy any versioned full_index-*.tar.zst archives before version.json so archive_object never 404s.
 seed_index_object "search/full_index.tar.zst" "application/octet-stream" "true"
+for f in "${SEED_DIR}"/search/full_index-*.tar.zst; do
+  [ -f "${f}" ] || continue
+  copy_if_missing "${f}" "search/$(basename "${f}")"
+done
 seed_index_object "search/version.json" "application/json" "false"
 
-# Seed non-unique overlay if CardApi already produced it locally.
+# Seed non-unique overlay (versioned archives + alias before sidecar) if CardApi already produced it locally.
 copy_if_missing "${SEED_DIR}/search/nonunique.tar.zst" "search/nonunique.tar.zst"
+for f in "${SEED_DIR}"/search/nonunique-*.tar.zst; do
+  [ -f "${f}" ] || continue
+  copy_if_missing "${f}" "search/$(basename "${f}")"
+done
 copy_if_missing "${SEED_DIR}/search/nonunique_version.json" "search/nonunique_version.json"
 
-# Seed manifest.json (empty array if absent everywhere so SearchApi never 404s on first boot).
-if object_exists "manifest.json"; then
-  echo "[s3-init] ${FORMATS_BUCKET}/manifest.json already exists; skipping."
-elif [ -f "${SEED_DIR}/manifest.json" ]; then
-  echo "[s3-init] Seeding ${FORMATS_BUCKET}/manifest.json from ${SEED_DIR}/manifest.json..."
-  upload_file "${SEED_DIR}/manifest.json" "manifest.json" "application/json"
-else
-  echo "[s3-init] Seeding empty ${FORMATS_BUCKET}/manifest.json ([])."
-  tmp_manifest="$(mktemp /tmp/s3-manifest.XXXXXX)"
-  printf '[]\n' > "${tmp_manifest}"
-  upload_file "${tmp_manifest}" "manifest.json" "application/json"
-  rm -f "${tmp_manifest}"
-fi
-
-# Seed deck-formats.json, all other top-level *.json format files, and deckfmt/ if present.
+# Seed pool files and deckfmt/ before manifest.json (matches ReleaseSeed publish ordering).
 if [ -d "${SEED_DIR}" ]; then
-  copy_if_missing "${SEED_DIR}/deck-formats.json" "deck-formats.json"
-
   for f in "${SEED_DIR}"/*.json; do
     [ -f "${f}" ] || continue
     name="$(basename "${f}")"
@@ -265,11 +270,43 @@ if [ -d "${SEED_DIR}" ]; then
   fi
 fi
 
+# Seed manifest.json:
+# - Never shadow manifest.json with an empty [] placeholder when CardApi is enabled,
+#   because CardApi's ReleaseSeed returns early if manifest.json already exists.
+# - If S3 only holds a legacy empty [] placeholder and a real local manifest.json exists,
+#   replace it with the real file.
+# - Only write an empty [] fallback when CardApi is disabled and no local manifest exists.
+if object_exists "manifest.json"; then
+  if is_empty_manifest_in_s3 && is_nonempty_local_manifest "${SEED_DIR}/manifest.json"; then
+    echo "[s3-init] Replacing empty ${FORMATS_BUCKET}/manifest.json ([]) with ${SEED_DIR}/manifest.json..."
+    upload_file "${SEED_DIR}/manifest.json" "manifest.json" "application/json"
+  else
+    echo "[s3-init] ${FORMATS_BUCKET}/manifest.json already exists; skipping."
+  fi
+elif is_nonempty_local_manifest "${SEED_DIR}/manifest.json"; then
+  echo "[s3-init] Seeding ${FORMATS_BUCKET}/manifest.json from ${SEED_DIR}/manifest.json..."
+  upload_file "${SEED_DIR}/manifest.json" "manifest.json" "application/json"
+elif [ "${CARDAPI_ENABLED}" = "true" ]; then
+  echo "[s3-init] Leaving ${FORMATS_BUCKET}/manifest.json absent so altered-cardapi-seed publishes real formats."
+else
+  echo "[s3-init] Seeding empty ${FORMATS_BUCKET}/manifest.json ([])."
+  tmp_manifest="$(mktemp /tmp/s3-manifest.XXXXXX)"
+  printf '[]\n' > "${tmp_manifest}"
+  upload_file "${tmp_manifest}" "manifest.json" "application/json"
+  rm -f "${tmp_manifest}"
+fi
+
+# Seed deck-formats.json last (after pools and manifest.json).
+if [ -d "${SEED_DIR}" ]; then
+  copy_if_missing "${SEED_DIR}/deck-formats.json" "deck-formats.json"
+fi
+
 # Sanity check anonymous read/private bucket boundaries.
-anon_fmt="$(curl -sS -o /dev/null -w '%{http_code}' "${S3_URL}/${FORMATS_BUCKET}/manifest.json")"
+# Probe search/full_index.tar.zst via HEAD (always present, even when manifest.json is deferred to altered-cardapi-seed).
+anon_fmt="$(curl -sS -o /dev/null -w '%{http_code}' -I "${S3_URL}/${FORMATS_BUCKET}/search/full_index.tar.zst")"
 anon_cdn="$(curl -sS -o /dev/null -w '%{http_code}' "${S3_URL}/${CDN_BACKUP_BUCKET}/")"
 if [ "${anon_fmt}" != "200" ] || [ "${anon_cdn}" != "403" ]; then
-  echo "[s3-init] ERROR: unexpected anonymous ACL check (formats manifest=${anon_fmt}, cdn-backup=${anon_cdn})." >&2
+  echo "[s3-init] ERROR: unexpected anonymous ACL check (formats full_index=${anon_fmt}, cdn-backup=${anon_cdn})." >&2
   exit 1
 fi
 
