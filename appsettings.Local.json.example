@@ -39,9 +39,10 @@
     "SearchApi": ""
   },
 
-  "//CardApi": "Optional. SeedTag: the CardsData release (vN) an empty CardApi database is seeded from; default: the latest.",
+  "//CardApi": "Optional. SeedTag: the CardsData release (vN) an empty CardApi database is seeded from; default: the latest. IndexerRef: SearchApi branch or commit whose cli-indexer the CardApi image builds (build arg INDEXER_REF); default: the Dockerfile's (main).",
   "CardApi": {
-    "SeedTag": ""
+    "SeedTag": "",
+    "IndexerRef": ""
   },
 
   "//Services": "Toggle which services the AppHost mounts. Same shape as appsettings.json. Optional services (draft, access, tumult, newsletter) default to false.",

@@ -485,6 +485,10 @@ if (Enabled("cardapi"))
         .WaitFor(cardApiDb)
         .WaitForCompletion(cardApiMigrations);
 
+    // SearchApi commit whose cli-indexer the image builds, while SearchApi's main lacks the index format CardApi needs
+    var indexerRef = builder.Configuration["CardApi:IndexerRef"];
+    if (!string.IsNullOrEmpty(indexerRef)) cardApiSeed.WithBuildArg("INDEXER_REF", indexerRef);
+
     WithCardApiPublicStorage(cardApiSeed, waitForS3Init: true);
 
     WithLocalTlsTrust(cardApiSeed, addS3Host: true, addAuthHost: false);
@@ -511,6 +515,7 @@ if (Enabled("cardapi"))
         .WithHttpHealthCheck("/healthz")
         .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/referentials" : "http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
         .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/formats" : "http://cardapi.altered.local.gd:8008/api/formats", "formats");
+    if (!string.IsNullOrEmpty(indexerRef)) cardApi.WithBuildArg("INDEXER_REF", indexerRef);
 
     WithCardApiPublicStorage(cardApi, includeCdnBackup: true);
 
@@ -569,6 +574,7 @@ if (Enabled("deckapi"))
         .WithEnvironment("GameApi__ApiKey", "dev-gameapi-deckapi-key")
         .WithEnvironment("ApiKeys__Maintenance", "dev-maintenance-key")
         .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
+        .WithEnvironment("ApiKeys__Lobby", "dev-lobby-key")
         .WithEnvironment("Formats__ConfigUrl", s3Enabled || Enabled("cardapi") ? $"{formatsBucketBaseUrl}/deck-formats.json" : "")
         .WithEnvironment("Formats__ManifestUrl", formatsManifestUrl)
         .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
@@ -1265,6 +1271,10 @@ if (Enabled("tumult"))
         .WithEnvironment("ENGINE_LOBBY_KEY", tumultLobbyKey)
         .WithEnvironment("GAME_API_URL", Enabled("gameapi") ? "http://altered-gameapi:8080" : "")
         .WithEnvironment("GAME_API_KEY", "dev-lobby-key")
+        // The players' decks, read as the engines read them; the Uniques' contents
+        .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? "http://altered-deckapi:8080" : "https://deckapi.altered.re")
+        .WithEnvironment("DECKS_API_KEY", "dev-lobby-key")
+        .WithEnvironment("UNIQUES_API_URL", searchUrl)
         .WithEnvironment("APP_URL", tumultPublicUrl)
         .WithEnvironment("Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command", "Warning")
         .WaitFor(tumultDb);
