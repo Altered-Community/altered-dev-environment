@@ -485,9 +485,9 @@ if (Enabled("cardapi"))
         .WaitFor(cardApiDb)
         .WaitForCompletion(cardApiMigrations);
 
-    // SearchApi commit whose cli-indexer the image builds, while SearchApi's main lacks the index format CardApi needs
-    var indexerRef = builder.Configuration["CardApi:IndexerRef"];
-    if (!string.IsNullOrEmpty(indexerRef)) cardApiSeed.WithBuildArg("INDEXER_REF", indexerRef);
+    // SearchApi branch or commit whose cli-indexer the image builds, while SearchApi's main lacks index-core/src/overlay.rs
+    var indexerRef = builder.Configuration["CardApi:IndexerRef"]?.Trim();
+    if (!string.IsNullOrWhiteSpace(indexerRef)) cardApiSeed.WithBuildArg("INDEXER_REF", indexerRef);
 
     WithCardApiPublicStorage(cardApiSeed, waitForS3Init: true);
 
@@ -515,7 +515,7 @@ if (Enabled("cardapi"))
         .WithHttpHealthCheck("/healthz")
         .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/referentials" : "http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
         .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/formats" : "http://cardapi.altered.local.gd:8008/api/formats", "formats");
-    if (!string.IsNullOrEmpty(indexerRef)) cardApi.WithBuildArg("INDEXER_REF", indexerRef);
+    if (!string.IsNullOrWhiteSpace(indexerRef)) cardApi.WithBuildArg("INDEXER_REF", indexerRef);
 
     WithCardApiPublicStorage(cardApi, includeCdnBackup: true);
 
@@ -574,7 +574,7 @@ if (Enabled("deckapi"))
         .WithEnvironment("GameApi__ApiKey", "dev-gameapi-deckapi-key")
         .WithEnvironment("ApiKeys__Maintenance", "dev-maintenance-key")
         .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
-        .WithEnvironment("ApiKeys__Lobby", "dev-lobby-key")
+        .WithEnvironment("ApiKeys__Lobby", "dev-deckapi-lobby-key")
         .WithEnvironment("Formats__ConfigUrl", s3Enabled || Enabled("cardapi") ? $"{formatsBucketBaseUrl}/deck-formats.json" : "")
         .WithEnvironment("Formats__ManifestUrl", formatsManifestUrl)
         .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
@@ -1273,7 +1273,7 @@ if (Enabled("tumult"))
         .WithEnvironment("GAME_API_KEY", "dev-lobby-key")
         // The players' decks, read as the engines read them; the Uniques' contents
         .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? "http://altered-deckapi:8080" : "https://deckapi.altered.re")
-        .WithEnvironment("DECKS_API_KEY", "dev-lobby-key")
+        .WithEnvironment("DECKS_API_KEY", Enabled("deckapi") ? "dev-deckapi-lobby-key" : "")
         .WithEnvironment("UNIQUES_API_URL", searchUrl)
         .WithEnvironment("APP_URL", tumultPublicUrl)
         .WithEnvironment("Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command", "Warning")
@@ -1291,6 +1291,13 @@ if (Enabled("tumult"))
         .WaitFor(tumultLobby)
         .WithUrl(tumultPublicUrl, "tumult");
 
+    if (Enabled("deckapi"))
+    {
+        tumultClient
+            .WithEnvironment("DECKS_API_UPSTREAM", "http://altered-deckapi:8080")
+            .WithEnvironment("DECKS_API_HOST", "altered-deckapi:8080");
+    }
+
     WithLocalTlsTrust(tumultEngine, addAuthHost: false);
     WithLocalTlsTrust(tumultLobby);
     WithLocalTlsTrust(tumultClient);
@@ -1304,6 +1311,15 @@ if (Enabled("tumult"))
     {
         tumultEngine.WithReferenceRelationship(gameApiResource);
         tumultLobby.WithReferenceRelationship(gameApiResource);
+    }
+    if (deckApiResource is not null)
+    {
+        tumultLobby.WithReferenceRelationship(deckApiResource);
+        tumultClient.WithReferenceRelationship(deckApiResource);
+    }
+    if (uniquesApiResource is not null)
+    {
+        tumultLobby.WithReferenceRelationship(uniquesApiResource);
     }
 
     tumultPg.WithParentRelationship(tumultLobby.Resource);

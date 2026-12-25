@@ -151,7 +151,7 @@ Disabled by default in `appsettings.json`; enable under `Services:<name>:Enabled
 
 - **`draft`** (`altered-draft`): built with `draft-pg/Dockerfile` (`postgres:17.6` + `postgresql-17-wal2json`, `wal_level=logical`), `altered-draft-migrations`, `altered-draft` (`:8010`), and `supabase/realtime:v2.102.3` (routed at `/realtime`). When enabled, `decks`, `deckapi`, and `bga` automatically point `ALTERED_DRAFT_URL` / `AlteredDraft__BaseUrl` at `http://altered-draft:8080` instead of `http://host.docker.internal:8080`.
 - **`access`** (`altered-access`): AlteredAccess (`:8011`) with Postgres 17.6, hardened container options (`--read-only`, `--cap-drop=ALL`, `no-new-privileges`), wired to `altered-access-web` and `altered-access-svc`.
-- **`tumult`** (`altered-tumult-*`): TumultEngine (`engine` with `--stop-signal SIGINT`, `lobby` with `BETA_ROLE=tumult-beta` default, `client` on `:8012`) + Postgres 17.6, wired to `altered-gameapi`, `altered-reunion-client`, `altered-deckapi` (`DECKS_API_URL`, the players' decks) and SearchApi (`UNIQUES_API_URL`, the Uniques' contents).
+- **`tumult`** (`altered-tumult-*`): TumultEngine (`engine` with `--stop-signal SIGINT`, `lobby` with `BETA_ROLE=tumult-beta` default, `client` on `:8012`) + Postgres 17.6, wired to `altered-gameapi`, `altered-reunion-client`, `altered-deckapi` (`DECKS_API_URL` / `DECKS_API_KEY` on `lobby` and `DECKS_API_UPSTREAM` / `DECKS_API_HOST` on `client` when `deckapi` is enabled) and SearchApi (`UNIQUES_API_URL`, the Uniques' contents).
 - **`newsletter`** (`altered-newsletter`): Listmonk `v6.2.0` (`:8013`) + Postgres `17-alpine` + `db-setup` using `AlteredOps` overlays (`i18n`, `static`, `sql`). `kc-sync` starts once `Newsletter:ListmonkApiToken` is configured in `appsettings.Local.json`.
 
 ## Service Details
@@ -159,10 +159,10 @@ Disabled by default in `appsettings.json`; enable under `Services:<name>:Enabled
 ### decks & deckapi
 - `altered-decks-api` (PHP/Symfony, `:8001`) and `altered-deckapi` (C#, `:8006`) share the local realm and sync decks in both directions when both are enabled.
 - `alice` is auto-seeded as admin in both DBs on startup.
-- Maintenance/API keys: `dev-maintenance-key` (DeckApi maintenance), `dev-bga-key` (BGA read-any-deck), `dev-gameapi-deckapi-key` (GameApi), `dev-lobby-key` (TumultEngine's lobby).
+- Maintenance/API keys: `dev-maintenance-key` (DeckApi maintenance), `dev-bga-key` (BGA read-any-deck), `dev-gameapi-deckapi-key` (GameApi), `dev-deckapi-lobby-key` (TumultEngine's lobby, `ApiKeys__Lobby` / `DECKS_API_KEY`, cleared when `deckapi` is disabled).
 
 ### cardapi & gameapi
-- `altered-cardapi-seed` imports the latest public CardsData release (`CardApi:SeedTag` pins a tag) on an empty DB and publishes to SeaweedFS (`altered-reunion-formats`). `CardApi:IndexerRef` picks the SearchApi branch or commit whose `cli-indexer` the image builds (needed while SearchApi's `main` lacks the index format CardApi expects). To re-seed from scratch, remove `altered-cardapi-pg-data` and `altered-cardapi-cardsdata`. Admin key: `dev-admin-key` (+ `X-Actor`).
+- `altered-cardapi-seed` imports the latest public CardsData release (`CardApi:SeedTag` pins a tag) on an empty DB and publishes to SeaweedFS (`altered-reunion-formats`). `CardApi:IndexerRef` picks the SearchApi branch or commit whose `cli-indexer` the image builds (needed while SearchApi's `main` lacks `index-core/src/overlay.rs`). To re-seed from scratch, remove `altered-cardapi-pg-data` and `altered-cardapi-cardsdata`. Admin key: `dev-admin-key` (+ `X-Actor`).
 - `altered-gameapi` (`:8009`) uses Postgres (`gameapi`), archives to SeaweedFS bucket `altered-gameapi-archives`, and falls back to `http://localhost:8007` for `AlteredBgaApi__BaseUrl` if `bga` is disabled (with a console warning). Keys: `dev-adjustment-key`, `dev-gameapi-deckapi-key`, `dev-gameserver-key`, `dev-lobby-key`, `dev-gamesync-key`.
 
 ### SearchApi (`uniques`)
@@ -183,7 +183,7 @@ Served via Vite dev server (HMR) on `http://localhost:8004` (and proxied at `htt
 ## Configuration
 
 - `appsettings.json` — committed defaults (`Tls:Enabled`, `S3:Enabled`, `Mailpit:Enabled`, and `Services:*:Enabled`).
-- `appsettings.Local.json` — **not committed** (copy from [appsettings.Local.json.example](appsettings.Local.json.example)). Overrides `ReposDirectory`, `RepoPaths` (including `SearchApi` / `uniques-search-api`), `CardApi:SeedTag`, `Uniques:*`, `AlteredDraftUrl`, `Newsletter:ListmonkApiToken`, and service/infra toggles.
+- `appsettings.Local.json` — **not committed** (copy from [appsettings.Local.json.example](appsettings.Local.json.example)). Overrides `ReposDirectory`, `RepoPaths` (including `SearchApi` / `uniques-search-api`), `CardApi:SeedTag`, `CardApi:IndexerRef`, `Uniques:*`, `AlteredDraftUrl`, `Newsletter:ListmonkApiToken`, and service/infra toggles.
 
 ## Test data seeding
 

@@ -68,6 +68,7 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 
 **Strict internal vs public URL rule:**
 - Server-to-server calls inside Docker **must** use the container alias (`*_URL`, e.g. `COMMUNITY_CDN_URL=http://altered-cardapi:8080/storage/cdn`, `CARDAPI_URL=http://altered-cardapi:8080`, `SearchApi__BaseUrl`, `UniquesSearch__BaseUrl` and `UNIQUES_API_URL=http://altered-uniques-api:8080`, `DECKS_API_URL=http://altered-deckapi:8080`, `TOURNAMENTS_API_URL=http://altered-gameapi:8080`, `FORMATS_MANIFEST_URL=http://altered-s3:8333/altered-reunion-formats/manifest.json`). Never put `localhost:<port>` in a container-side constant.
+- `altered-tumult-lobby` receives `DECKS_API_URL` (`http://altered-deckapi:8080` when `deckapi` is enabled, else prod `https://deckapi.altered.re`), `DECKS_API_KEY` (`dev-deckapi-lobby-key` when `deckapi` is enabled, else `""` so dev keys are never sent to prod), and `UNIQUES_API_URL=http://altered-uniques-api:8080`. `altered-tumult-client` (Caddy) receives `DECKS_API_UPSTREAM=http://altered-deckapi:8080` and `DECKS_API_HOST=altered-deckapi:8080` when `deckapi` is enabled (otherwise Caddy defaults to `https://deckapi.altered.re`).
 - Browser-facing URLs emitted to SPAs/links **must** use `*_PUBLIC_URL` / `*_WEB_URL` (`https://*.altered.local.gd` under TLS, or `http://localhost:<port>` under HTTP fallback).
 - Exception: `auth.altered.local.gd` (and `s3.altered.local.gd` when needed) are mapped via `--add-host <host>:host-gateway` so containers reach Traefik at the exact same URL as the browser (required for OIDC `iss` matching and S3 SigV4).
 
@@ -125,6 +126,7 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 | `ApiKeys__Adjustment` / `TOURNAMENTS_API_KEY` | `dev-adjustment-key` | `website` → `gameapi` |
 | `ApiKeys__GameServer` / `ALTERED_GAME_API_KEY` | `dev-gameserver-key` | `tumult-engine` → `gameapi` |
 | `ApiKeys__Lobby` / `GAME_API_KEY` | `dev-lobby-key` | `tumult-lobby` → `gameapi` |
+| `ApiKeys__Lobby` / `DECKS_API_KEY` | `dev-deckapi-lobby-key` | `tumult-lobby` → `deckapi` (cleared to `""` when `deckapi` is disabled) |
 | `SearchApi__ReloadKey` / `INDEX__RELOAD__API_KEY` | `dev-reload-key` | `cardapi` → `SearchApi` |
 | SeaweedFS S3 (`fr-par`) | `altereddev` / `altereddevsecret` | `cardapi`, `gameapi`, `s3-init` |
 
@@ -155,7 +157,8 @@ When `Tls:Enabled=true` (default), Traefik terminates HTTPS on `:443` and redire
 3. **Disabled `bga` in `appsettings.Local.json`:** `GameApi` and `AlteredOwnership` throw on startup if `AlteredBgaApi__BaseUrl` or `ExternalHosts__BgaApiBase` is empty. Keep a non-empty fallback (`http://localhost:8007`) when `bga` is disabled.
 4. **`.NET` repos on Windows need `.dockerignore`:** without excluding `**/bin/` and `**/obj/`, `COPY src/ src/` overwrites Linux `dotnet restore` assets with Windows `obj/project.assets.json` (`NETSDK1064`).
 5. **Cold-start race on `seed-decks`:** `altered-website` only waits on `altered-website-db`, so its first entrypoint run may log a token error for `bob` before `altered-auth` is ready. Re-running `alteredcore-server seed-decks` once `auth` and `deckapi` are healthy succeeds (`exit 0`).
-6. **Optional services (`draft`, `access`, `tumult`, `newsletter`):** default `false` in `appsettings.json`. When `draft` is enabled, `alteredDraftUrl` automatically switches from `http://host.docker.internal:8080` to `http://altered-draft:8080`. `access` runs `--read-only`, `--cap-drop=ALL`, `no-new-privileges`. `tumult` enforces `BETA_ROLE=tumult-beta`.
+6. **Optional services (`draft`, `access`, `tumult`, `newsletter`):** default `false` in `appsettings.json`. When `draft` is enabled, `alteredDraftUrl` automatically switches from `http://host.docker.internal:8080` to `http://altered-draft:8080`. `access` runs `--read-only`, `--cap-drop=ALL`, `no-new-privileges`. `tumult` enforces `BETA_ROLE=tumult-beta`, wires `tumult-lobby` to `altered-deckapi` (`DECKS_API_URL` / `DECKS_API_KEY`) and `altered-uniques-api` (`UNIQUES_API_URL`), and wires `tumult-client` Caddy (`DECKS_API_UPSTREAM` / `DECKS_API_HOST`) to `altered-deckapi` when `deckapi` is enabled (leaving `DECKS_API_KEY=""` when `deckapi` is disabled).
+7. **`CardApi:IndexerRef` build arg:** set `CardApi:IndexerRef` in `appsettings.Local.json` (trimmed, passed as Docker build arg `INDEXER_REF` to both `altered-cardapi-seed` and `altered-cardapi`) to select the `SearchApi` branch or commit whose `cli-indexer` is built — required while `SearchApi`'s `main` lacks `index-core/src/overlay.rs`.
 
 ## 8. Verification Checklist Before Opening a PR
 
