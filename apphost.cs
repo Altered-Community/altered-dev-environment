@@ -81,6 +81,12 @@ var searchUrl = Enabled("uniques") ? "http://altered-uniques-api:8080" : SearchP
 var searchPublicUrl = !Enabled("uniques") ? SearchProdUrl
     : tlsEnabled ? "https://search.altered.local.gd" : "http://localhost:8005";
 
+// DeckApi: container alias for internal callers, production fallback when `deckapi` is off.
+const string DeckApiInternalHost = "altered-deckapi:8080";
+const string DeckApiInternalUrl = $"http://{DeckApiInternalHost}";
+const string DeckApiProdUrl = "https://deckapi.altered.re";
+const string DeckApiLobbyKey = "dev-deckapi-lobby-key";
+
 // S3 (SeaweedFS) shared constants. Matches CardApi/tests/CardApi.Tests/Publishing/S3ObjectStoreTests.cs.
 const string S3Image = "chrislusf/seaweedfs";
 const string S3ImageTag = "latest";
@@ -505,7 +511,7 @@ if (Enabled("cardapi"))
         .WithEnvironment("Cdn__Directory", "/data/cdn")
         .WithEnvironment("Cdn__PublicUrl", CardApiCdnPublicUrl)
         .WithBindMount(cardApiCdnDir, "/data/cdn")
-        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
+        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? DeckApiInternalUrl : "")
         .WithEnvironment("DeckApi__MaintenanceKey", "dev-maintenance-key")
         .WithEnvironment("SearchApi__BaseUrl", Enabled("uniques") ? searchUrl : "")
         .WithEnvironment("SearchApi__ReloadKey", "dev-reload-key")
@@ -574,7 +580,7 @@ if (Enabled("deckapi"))
         .WithEnvironment("GameApi__ApiKey", "dev-gameapi-deckapi-key")
         .WithEnvironment("ApiKeys__Maintenance", "dev-maintenance-key")
         .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
-        .WithEnvironment("ApiKeys__Lobby", "dev-deckapi-lobby-key")
+        .WithEnvironment("ApiKeys__Lobby", DeckApiLobbyKey)
         .WithEnvironment("Formats__ConfigUrl", s3Enabled || Enabled("cardapi") ? $"{formatsBucketBaseUrl}/deck-formats.json" : "")
         .WithEnvironment("Formats__ManifestUrl", formatsManifestUrl)
         .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
@@ -883,9 +889,9 @@ if (Enabled("bga"))
         .WithContainerRuntimeArgs("--add-host", "host.docker.internal:host-gateway")
         .WithEnvironment("ASPNETCORE_ENVIRONMENT", tlsEnabled ? "Production" : "Development")
         .WithEnvironment("ConnectionStrings__bgadb", bgaConnection)
-        .WithEnvironment("Upstream__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080"
+        .WithEnvironment("Upstream__BaseUrl", Enabled("deckapi") ? DeckApiInternalUrl
             : Enabled("decks") ? "http://altered-decks-api:80" : "https://decks.alteredcore.org")
-        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
+        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? DeckApiInternalUrl : "")
         .WithEnvironment("DeckApi__ApiKey", "dev-bga-key")
         .WithEnvironment("UniquesSearch__BaseUrl",
             !Enabled("uniques") && builder.Configuration["Bga:UniquesSearchUrl"] is { Length: > 0 } bgaSearchUrl
@@ -1053,7 +1059,7 @@ if (Enabled("website"))
         .WithEnvironment("CDN_URL", "https://cdn.alteredcore.org")
         .WithEnvironment("UNIQUES_API_URL", searchUrl)
         .WithEnvironment("UNIQUES_API_PUBLIC_URL", searchPublicUrl)
-        .WithEnvironment("DECKS_API_URL", "http://altered-deckapi:8080")
+        .WithEnvironment("DECKS_API_URL", DeckApiInternalUrl)
         .WithEnvironment("DECKS_API_MAINTENANCE_KEY", "dev-maintenance-key")
         .WithEnvironment("COMMUNITY_CDN_URL", "http://altered-cardapi:8080/storage/cdn")
         .WithEnvironment("COMMUNITY_CDN_PUBLIC_URL", CardApiCdnPublicUrl)
@@ -1155,7 +1161,7 @@ if (Enabled("draft"))
         .WithHttpEndpoint(port: 8010, targetPort: 8080, name: "http")
         .WithEnvironment("DATABASE_URL", draftDbUrl)
         .WithEnvironment("DATABASE_SSL", "false")
-        .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
+        .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? DeckApiInternalUrl : "")
         .WithEnvironment("KEYCLOAK_ISSUER", $"{AuthUrl}/realms/players")
         .WithEnvironment("KEYCLOAK_CLIENT_ID", "altered-draft")
         .WithEnvironment("KEYCLOAK_CLIENT_SECRET", "dev-altered-draft-secret")
@@ -1272,8 +1278,8 @@ if (Enabled("tumult"))
         .WithEnvironment("GAME_API_URL", Enabled("gameapi") ? "http://altered-gameapi:8080" : "")
         .WithEnvironment("GAME_API_KEY", "dev-lobby-key")
         // The players' decks, read as the engines read them; the Uniques' contents
-        .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? "http://altered-deckapi:8080" : "https://deckapi.altered.re")
-        .WithEnvironment("DECKS_API_KEY", Enabled("deckapi") ? "dev-deckapi-lobby-key" : "")
+        .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? DeckApiInternalUrl : DeckApiProdUrl)
+        .WithEnvironment("DECKS_API_KEY", Enabled("deckapi") ? DeckApiLobbyKey : "")
         .WithEnvironment("UNIQUES_API_URL", searchUrl)
         .WithEnvironment("APP_URL", tumultPublicUrl)
         .WithEnvironment("Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command", "Warning")
@@ -1294,8 +1300,8 @@ if (Enabled("tumult"))
     if (Enabled("deckapi"))
     {
         tumultClient
-            .WithEnvironment("DECKS_API_UPSTREAM", "http://altered-deckapi:8080")
-            .WithEnvironment("DECKS_API_HOST", "altered-deckapi:8080");
+            .WithEnvironment("DECKS_API_UPSTREAM", DeckApiInternalUrl)
+            .WithEnvironment("DECKS_API_HOST", DeckApiInternalHost);
     }
 
     WithLocalTlsTrust(tumultEngine, addAuthHost: false);
