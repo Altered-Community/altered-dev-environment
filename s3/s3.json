@@ -1,0 +1,21 @@
+{
+  "identities": [
+    {
+      "name": "altereddev",
+      "credentials": [
+        {
+          "accessKey": "altereddev",
+          "secretKey": "altereddevsecret"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List"]
+    },
+    {
+      "name": "anonymous",
+      "actions": [
+        "Read:altered-reunion-formats",
+        "List:altered-reunion-formats"
+      ]
+    }
+  ]
+}
