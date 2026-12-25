@@ -4,7 +4,7 @@
  *
  * Populates test data across all 5 modules without deleting existing rows:
  *   - events     : Frontier seasons, event brands + logos, upcoming BGA tournaments JSON
- *   - website    : MariaDB CMS/feature tables (announcements, projects, builders, RSS,
+ *   - website    : MySQL 8.0 (or MariaDB) CMS/feature tables (announcements, projects, builders, RSS,
  *                  newsletter, news draft/pinned, deck-contest votes, favorites)
  *   - decks      : Legal/draft/private/invalid decks across all formats & factions + upvotes/views
  *                  (synced into DeckApi via `import-legacy` when altered-deckapi is running)
@@ -86,8 +86,9 @@ function printHelp() {
       '  COLLECTION_API_URL    Collection API base (default: http://localhost:8002)',
       '  ALTERED_CORE_URL      Cards catalog API base (default: https://cards.alteredcore.org)',
       '  ALTERED_REPOS_DIR     Parent directory containing sibling repos',
-      '  WEBSITE_DB_PASSWORD   MariaDB root password (default: root)',
+      '  WEBSITE_DB_PASSWORD   MySQL 8.0 (or MariaDB) root password (default: root)',
       '  PG_PASSWORD           PostgreSQL postgres password (default: altereddev)',
+      '  NODE_EXTRA_CA_CERTS   Path to local CA (.data/tls/ca.crt) when using https://*.altered.local.gd',
     ].join('\n'),
   );
 }
@@ -269,18 +270,15 @@ function execMariaDb(container, sql) {
       '-e',
       `MYSQL_PWD=${WEBSITE_DB_PASSWORD}`,
       container,
-      'mariadb',
-      '--default-character-set=utf8mb4',
-      '--batch',
-      '-u',
-      'root',
-      'alteredcore',
+      'sh',
+      '-c',
+      'if command -v mysql >/dev/null 2>&1; then exec mysql --default-character-set=utf8mb4 --batch -u root alteredcore; elif command -v mariadb >/dev/null 2>&1; then exec mariadb --default-character-set=utf8mb4 --batch -u root alteredcore; else echo "Neither mysql nor mariadb CLI found in container" >&2; exit 127; fi',
     ],
     { input: sql, encoding: 'utf8' },
   );
   if (res.status !== 0) {
     const detail = res.stderr || res.error?.message || `exit code ${res.status}`;
-    throw new Error(`MariaDB error:\n${detail}\nSQL preview:\n${sql.slice(0, 500)}`);
+    throw new Error(`MySQL 8.0 (or MariaDB) error:\n${detail}\nSQL preview:\n${sql.slice(0, 500)}`);
   }
   return res.stdout;
 }
@@ -381,7 +379,27 @@ function parseJsonArraySetting(settingName, raw) {
 
 async function httpJson(url, options = {}) {
   const signal = options.signal ?? AbortSignal.timeout(HTTP_TIMEOUT_MS);
-  const res = await fetch(url, { ...options, signal });
+  let res;
+  try {
+    res = await fetch(url, { ...options, signal });
+  } catch (err) {
+    const code = err?.cause?.code;
+    if (
+      !process.env.NODE_EXTRA_CA_CERTS &&
+      String(url).startsWith('https://') &&
+      /\.altered\.local\.gd(?:[:/]|$)/i.test(String(url)) &&
+      (code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+        code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+        code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+        code === 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY')
+    ) {
+      throw new Error(
+        `${err.message} (hint: pass NODE_EXTRA_CA_CERTS=.data/tls/ca.crt or trust the local CA via ./trust-ca.ps1 / ./trust-ca.sh)`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
   const text = await res.text();
   let json = null;
   try {
@@ -912,11 +930,11 @@ async function seedEvents({ websiteDb, websiteRepo, dryRun }) {
 }
 
 // ---------------------------------------------------------------------------
-// Module 2: Website MariaDB CMS + Features
+// Module 2: Website MySQL 8.0 (or MariaDB) CMS + Features
 // ---------------------------------------------------------------------------
 
 async function seedWebsite({ websiteDb, dryRun }) {
-  console.log('\n[website] Seeding MariaDB CMS, features, votes & favorites...');
+  console.log('\n[website] Seeding MySQL 8.0 (or MariaDB) CMS, features, votes & favorites...');
   if (!websiteDb) {
     console.log('  [skip] altered-website-db container not running.');
     return;

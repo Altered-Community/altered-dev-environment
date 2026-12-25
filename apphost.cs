@@ -9,7 +9,11 @@
 #:package MySqlConnector@2.6.2
 
 using System.Diagnostics;
+using System.Net;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Microsoft.Extensions.Configuration;
 using MySqlConnector;
 using Npgsql;
@@ -37,6 +41,11 @@ var reposDir = builder.Configuration["ReposDirectory"]
 
 bool Enabled(string service) => builder.Configuration.GetValue($"Services:{service}:Enabled", true);
 
+// Production-parity toggles (set to false in appsettings.Local.json for direct HTTP / local disk fallback).
+var tlsEnabled = builder.Configuration.GetValue("Tls:Enabled", true);
+var s3Enabled = builder.Configuration.GetValue("S3:Enabled", true);
+var mailpitEnabled = builder.Configuration.GetValue("Mailpit:Enabled", true);
+
 // ---------------------------------------------------------------------------
 // Repos: clone on demand, otherwise use the local checkout.
 // ---------------------------------------------------------------------------
@@ -52,202 +61,388 @@ var repoUrls = new Dictionary<string, string>
     ["AlteredOwnership"] = "https://github.com/Altered-Re-Union/AlteredOwnership.git",
     ["alteredcore-website"] = "https://github.com/Altered-Community/alteredcore-website.git",
     ["altered-deckbuilder-poc-v2"] = "https://github.com/Altered-Community/altered-deckbuilder-poc-v2.git",
-    ["uniques-search-api"] = "https://github.com/Altered-Re-Union/uniques-search-api.git",
+    ["SearchApi"] = "https://github.com/Altered-Re-Union/SearchApi.git",
+    ["GameApi"] = "https://github.com/Altered-Re-Union/GameApi.git",
+    ["altered-draft"] = "https://github.com/Altered-Re-Union/altered-draft.git",
+    ["AlteredAccess"] = "https://github.com/Altered-Re-Union/AlteredAccess.git",
+    ["TumultEngine"] = "https://github.com/Altered-Re-Union/TumultEngine.git",
+    ["AlteredOps"] = "https://github.com/Altered-Re-Union/AlteredOps.git",
 };
 
-// Handles to cross-referenced resources, assigned as each service is mounted, so
-// later services can WaitFor them only when their dependency is actually enabled.
-IResourceBuilder<ContainerResource>? authApp = null;
-IResourceBuilder<ContainerResource>? decksApp = null;
-IResourceBuilder<ContainerResource>? collectionApp = null;
+// Shared public/internal endpoints.
+var AuthUrl = tlsEnabled ? "https://auth.altered.local.gd" : "http://auth.altered.local.gd:18080";
+var AuthHostHeader = tlsEnabled ? "auth.altered.local.gd" : "auth.altered.local.gd:18080";
+var websitePublicUrl = tlsEnabled ? "https://website.altered.local.gd" : "http://website.altered.local.gd:18181";
+const string CardsProdUrl = "https://cards.alteredcore.org";
 
-// The DB server resources, captured so DbGate can declare a relationship to each
-// (graph edges) — only the enabled ones are non-null.
-IResource? decksPgResource = null;
-IResource? collectionPgResource = null;
-IResource? websiteDbResource = null;
+// SearchApi: container alias for the other services, public URL for the browser; production when `uniques` is off.
+const string SearchProdUrl = "https://search.altered.re";
+var searchUrl = Enabled("uniques") ? "http://altered-uniques-api:8080" : SearchProdUrl;
+var searchPublicUrl = !Enabled("uniques") ? SearchProdUrl
+    : tlsEnabled ? "https://search.altered.local.gd" : "http://localhost:8005";
 
-// The uniques API resource, captured so the demo-ui can declare a graph relationship to
-// it (browser-side runtime dependency — edge only, no startup gating).
-IResource? uniquesApiResource = null;
+// DeckApi: container alias for internal callers, production fallback when `deckapi` is off.
+const string DeckApiInternalHost = "altered-deckapi:8080";
+const string DeckApiInternalUrl = $"http://{DeckApiInternalHost}";
+const string DeckApiProdUrl = "https://deckapi.altered.re";
+const string DeckApiLobbyKey = "dev-deckapi-lobby-key";
 
-// CardApi's local "public bucket": a host directory CardApi writes (formats manifest, pools, deck-formats.json,
-// Deckfmt, search index) and serves at /storage/public/. Null when the cardapi service is off.
-string? cardApiPublicDir = null;
-IResource? cardApiResource = null;
+// S3 (SeaweedFS) shared constants. Matches CardApi/tests/CardApi.Tests/Publishing/S3ObjectStoreTests.cs.
+const string S3Image = "chrislusf/seaweedfs";
+const string S3ImageTag = "latest";
+const string S3AccessKey = "altereddev";
+const string S3SecretKey = "altereddevsecret";
+const string S3Region = "fr-par";
+const string S3InternalUrl = "http://altered-s3:8333";
+var S3PublicUrl = tlsEnabled ? "https://s3.altered.local.gd" : "http://localhost:8333";
+const string FormatsBucket = "altered-reunion-formats";
+const string CdnBackupBucket = "altered-cdn-backup";
+const string ArchivesBucket = "altered-gameapi-archives";
 
-// Services bga-api talks to, captured for its graph edges (null when off).
-IResource? deckApiResource = null;
-IResource? ownershipResource = null;
-// Container-to-container URL (used by DeckApi to fetch deck-formats.json / manifest.json over the Aspire network)
-// vs. browser-reachable URL (returned by CardApi in admin UI publication links).
+// CardApi storage endpoints.
 const string CardApiStorageUrl = "http://altered-cardapi:8080/storage/public";
-const string CardApiPublicStorageUrl = "http://cardapi.altered.local.gd:8008/storage/public";
+var CardApiPublicStorageUrl = tlsEnabled ? "https://cardapi.altered.local.gd/storage/public" : "http://cardapi.altered.local.gd:8008/storage/public";
+var CardApiCdnPublicUrl = tlsEnabled ? "https://cardapi.altered.local.gd/storage/cdn" : "http://localhost:8008/storage/cdn";
+const string ProdFormatsBucketUrl = "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud";
+var formatsBucketBaseUrl = s3Enabled
+    ? $"{S3InternalUrl}/{FormatsBucket}"
+    : Enabled("cardapi")
+        ? CardApiStorageUrl
+        : ProdFormatsBucketUrl;
+var formatsManifestUrl = $"{formatsBucketBaseUrl}/manifest.json";
+var deckfmtManifestUrl = $"{formatsBucketBaseUrl}/deckfmt/manifest.json";
 
-// Postgres major version of every project DB. Aspire 17 defaults to postgres 18, which refuses the data
-// volumes created by earlier versions of this AppHost (postgres 17): keep 17 until the volumes are migrated
-// (pg_upgrade, or dump + restore) together.
+// altered-draft URL: automatic container alias when the local draft service is enabled;
+// otherwise points at the host's `make dev` (or appsettings.Local.json "AlteredDraftUrl").
+var alteredDraftUrl = Enabled("draft")
+    ? "http://altered-draft:8080"
+    : builder.Configuration["AlteredDraftUrl"] ?? "http://host.docker.internal:8080";
+
+// Postgres major version of every project DB (except Keycloak, which uses 15, and newsletter, 17-alpine).
+// Aspire 17 defaults to postgres 18, which refuses the postgres 17 data volumes created by earlier versions.
 const string PostgresImageTag = "17.6";
 
-// ===========================================================================
-// auth — Keycloak (local), built from AlteredAuth/build/Dockerfile so it carries
-// the custom "unique-attribute" provider (pseudo uniqueness) + Altered themes.
-// The image is a prod/optimized build, so we override the command to run dev mode
-// with H2 and import the realm seeded by AlteredAuth/dev/clean.js.
-//
-// One URL for everyone — http://auth.altered.local.gd:8080 — so it works for the
-// browser (login/consent + token "iss"), server-side API calls (JWKS) AND
-// browser-driven OAuth started by a container (the decks /admin flow), with NO
-// hosts-file edit. We namespace under `altered.local.gd` so it can't clash with
-// another project also using local.gd.
-//   - Browser: `*.local.gd` is public DNS resolving to 127.0.0.1 (any depth),
-//     reaching the 0.0.0.0:8080 publish below on loopback.
-//   - Containers: they'd also resolve it to 127.0.0.1 (themselves), so we override
-//     it with --add-host -> the host gateway, also reaching 0.0.0.0:8080.
-// We publish Keycloak on 0.0.0.0 (not the 127.0.0.1 the Aspire proxy would use) so
-// the gateway path works. A `*.localhost` host can't be used: libc short-circuits
-// it to loopback inside containers (and --add-host wouldn't override that).
-// ===========================================================================
-const string AuthUrl = "http://auth.altered.local.gd:18080";
+// Shared directory for CardApi's local public bucket and SeaweedFS init seed source.
+var cardApiPublicDir = Path.Combine(appHostDir, ".data", "cardapi", "public");
+var cardApiCdnDir = Path.Combine(appHostDir, ".data", "cardapi", "cdn");
+Directory.CreateDirectory(cardApiPublicDir);
+Directory.CreateDirectory(cardApiCdnDir);
 
+// ---------------------------------------------------------------------------
+// Local TLS CA + wildcard certificate + full CA bundle (pure C# — no mkcert/openssl needed).
+// Persisted under .data/tls/ so the user only needs to run trust-ca.ps1 / trust-ca.sh once.
+// ---------------------------------------------------------------------------
+var tlsDir = Path.Combine(appHostDir, ".data", "tls");
+var tlsCaCertPath = Path.Combine(tlsDir, "ca.crt");
+var tlsCaBundlePath = Path.Combine(tlsDir, "ca-bundle.crt");
+if (tlsEnabled)
+{
+    EnsureLocalTlsAssets(tlsDir);
+}
+
+// Handles to cross-referenced resources, assigned as each service is mounted, so
+// later services can WaitFor / add graph edges only when their dependency is enabled.
+IResourceBuilder<ContainerResource>? authApp = null;
+IResourceBuilder<ContainerResource>? decksApp = null;
+IResourceBuilder<ContainerResource>? s3App = null;
+IResourceBuilder<ContainerResource>? s3InitApp = null;
+IResource? mailpitResource = null;
+IResource? cardApiResource = null;
+IResourceBuilder<ContainerResource>? cardApiApp = null;
+IResourceBuilder<ContainerResource>? cardApiSeedApp = null;
+IResource? deckApiResource = null;
+IResourceBuilder<ContainerResource>? deckApiApp = null;
+IResource? uniquesApiResource = null;
+IResource? ownershipResource = null;
+IResource? bgaResource = null;
+IResource? gameApiResource = null;
+
+// Injects the host-gateway override for auth.altered.local.gd (always, so containers reach
+// Keycloak at the exact browser URL in both TLS and HTTP modes) and, when Tls:Enabled is true,
+// mounts the combined system+local CA bundle so internal HTTPS calls trust Traefik while
+// external HTTPS calls (GitHub, prod S3, cards.alteredcore.org) keep working.
+IResourceBuilder<T> WithLocalTlsTrust<T>(
+    IResourceBuilder<T> rb,
+    bool addS3Host = false,
+    bool addAuthHost = true) where T : ContainerResource
+{
+    if (addAuthHost)
+    {
+        rb.WithContainerRuntimeArgs("--add-host", "auth.altered.local.gd:host-gateway");
+    }
+
+    if (!tlsEnabled)
+    {
+        return rb;
+    }
+
+    if (addS3Host && s3Enabled)
+    {
+        rb.WithContainerRuntimeArgs("--add-host", "s3.altered.local.gd:host-gateway");
+    }
+
+    return rb
+        .WithBindMount(tlsCaBundlePath, "/etc/ssl/certs/ca-certificates.crt", isReadOnly: true)
+        .WithBindMount(tlsCaCertPath, "/etc/ssl/certs/altered-local-ca.crt", isReadOnly: true)
+        .WithEnvironment("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .WithEnvironment("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
+        .WithEnvironment("NODE_EXTRA_CA_CERTS", "/etc/ssl/certs/altered-local-ca.crt");
+}
+
+(IResourceBuilder<PostgresServerResource> Server, IResourceBuilder<PostgresDatabaseResource> Db) AddServicePostgres(
+    string service,
+    string dbResourceName,
+    string databaseName,
+    string? userName = null,
+    string imageTag = PostgresImageTag)
+{
+    IResourceBuilder<ParameterResource>? userParam = userName is null
+        ? null
+        : builder.AddParameter($"altered-{service}-db-user", userName)
+            .WithInitialState(Hidden("Parameter"));
+    var passwordParam = builder.AddParameter($"altered-{service}-db-password", "altereddev", secret: true)
+        .WithInitialState(Hidden("Parameter"));
+    var pg = builder.AddPostgres($"altered-{service}-pg", userName: userParam, password: passwordParam)
+        .WithImageTag(imageTag)
+        .WithDataVolume($"altered-{service}-pg-data");
+    var db = pg.AddDatabase(dbResourceName, databaseName)
+        .WithInitialState(Hidden("Database"));
+    return (pg, db);
+}
+
+void WithS3Bucket(IResourceBuilder<ContainerResource> rb, string bucketConfigKey, string bucketName)
+{
+    rb.WithEnvironment($"Storage__Buckets__{bucketConfigKey}__Name", bucketName)
+      .WithEnvironment($"Storage__Buckets__{bucketConfigKey}__PublicUrl", $"{S3PublicUrl}/{bucketName}")
+      .WithEnvironment($"Storage__Buckets__{bucketConfigKey}__AccessKey", S3AccessKey)
+      .WithEnvironment($"Storage__Buckets__{bucketConfigKey}__SecretKey", S3SecretKey);
+}
+
+void WithCardApiPublicStorage(
+    IResourceBuilder<ContainerResource> rb,
+    bool includeCdnBackup = false,
+    bool waitForS3Init = false)
+{
+    if (s3Enabled)
+    {
+        // Omit Storage__Buckets__public__Directory so CardApi selects S3ObjectStore (SeaweedFS).
+        rb.WithEnvironment("Storage__Endpoint", S3InternalUrl)
+          .WithEnvironment("Storage__Region", S3Region);
+        WithS3Bucket(rb, "public", FormatsBucket);
+        if (includeCdnBackup)
+        {
+            WithS3Bucket(rb, "cdn-backup", CdnBackupBucket);
+        }
+        if (waitForS3Init && s3InitApp is not null)
+        {
+            rb.WaitForCompletion(s3InitApp);
+        }
+        if (s3App is not null)
+        {
+            rb.WithReferenceRelationship(s3App.Resource);
+        }
+    }
+    else
+    {
+        rb.WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
+          .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
+          .WithBindMount(cardApiPublicDir, "/data/public");
+    }
+}
+
+void WaitForFormatsSeed(
+    IResourceBuilder<ContainerResource> rb,
+    bool waitForLocalCardApi = true,
+    bool referenceCardApi = true)
+{
+    if (s3InitApp is not null) rb.WaitForCompletion(s3InitApp);
+    if (cardApiSeedApp is not null) rb.WaitForCompletion(cardApiSeedApp);
+    if (!s3Enabled && waitForLocalCardApi && cardApiApp is not null) rb.WaitFor(cardApiApp);
+    if (s3App is not null) rb.WithReferenceRelationship(s3App.Resource);
+    if (referenceCardApi && cardApiResource is not null) rb.WithReferenceRelationship(cardApiResource);
+}
+
+// ===========================================================================
+// traefik — Local HTTPS reverse proxy mirroring AlteredOps (Traefik v3.6).
+// Routes https://*.altered.local.gd on :443 using our wildcard cert (.data/tls/)
+// and redirects :80 -> :443. Reaches every service by its Aspire resource alias.
+// ===========================================================================
+if (tlsEnabled)
+{
+    builder.AddContainer("altered-traefik", "traefik", "v3.6")
+        .WithEnvironment("DOCKER_API_VERSION", "1.43")
+        .WithContainerRuntimeArgs("-p", "0.0.0.0:80:80", "-p", "0.0.0.0:443:443")
+        .WithBindMount(Path.Combine(appHostDir, "traefik", "dynamic.yml"), "/etc/traefik/dynamic.yml", isReadOnly: true)
+        .WithBindMount(tlsDir, "/certs", isReadOnly: true)
+        .WithArgs(
+            "--entrypoints.web.address=:80",
+            "--entrypoints.web.http.redirections.entrypoint.to=websecure",
+            "--entrypoints.web.http.redirections.entrypoint.scheme=https",
+            "--entrypoints.websecure.address=:443",
+            "--providers.file.filename=/etc/traefik/dynamic.yml",
+            "--providers.file.watch=true",
+            "--api.dashboard=true",
+            "--api.insecure=true")
+        .WithUrl("https://traefik.altered.local.gd/dashboard/", "traefik dashboard");
+}
+
+// ===========================================================================
+// s3 — SeaweedFS local S3-compatible object storage mirroring Scaleway S3.
+// Buckets created and seeded once by altered-s3-init (s3/init-buckets.sh):
+//   - altered-reunion-formats (public read via s3/s3.json: manifest, pools, deck-formats, search index)
+//   - altered-cdn-backup      (private)
+//   - altered-gameapi-archives (private)
+// ===========================================================================
+if (s3Enabled)
+{
+    s3App = builder.AddContainer("altered-s3", S3Image, S3ImageTag)
+        .WithArgs("server", "-s3", "-s3.config=/etc/s3.json", "-s3.port=8333", "-filer", "-filer.port=8888", "-dir=/data")
+        .WithVolume("altered-s3-data", "/data")
+        .WithBindMount(Path.Combine(appHostDir, "s3", "s3.json"), "/etc/s3.json", isReadOnly: true)
+        .WithHttpEndpoint(port: 8333, targetPort: 8333, name: "s3")
+        .WithHttpEndpoint(port: 8888, targetPort: 8888, name: "filer")
+        .WithHttpHealthCheck("/healthz", endpointName: "s3")
+        .WithUrl(tlsEnabled ? "https://s3-console.altered.local.gd/" : "http://localhost:8888/", "s3 filer");
+
+    s3InitApp = builder.AddContainer("altered-s3-init", S3Image, S3ImageTag)
+        .WithBindMount(Path.Combine(appHostDir, "s3", "init-buckets.sh"), "/init-buckets.sh", isReadOnly: true)
+        .WithBindMount(cardApiPublicDir, "/seed-public", isReadOnly: true)
+        .WithEntrypoint("/bin/sh")
+        .WithArgs("/init-buckets.sh")
+        .WithEnvironment("S3_URL", S3InternalUrl)
+        .WithEnvironment("S3_ACCESS_KEY", S3AccessKey)
+        .WithEnvironment("S3_SECRET_KEY", S3SecretKey)
+        .WithEnvironment("S3_REGION", S3Region)
+        .WithEnvironment("SEED_PUBLIC_DIR", "/seed-public")
+        .WithEnvironment("CARDAPI_ENABLED", Enabled("cardapi") ? "true" : "false")
+        .WaitFor(s3App);
+
+    s3InitApp.WithParentRelationship(s3App.Resource);
+}
+
+// ===========================================================================
+// mailpit — Local SMTP sink + web inbox for Keycloak verifyEmail and Listmonk.
+// ===========================================================================
+if (mailpitEnabled)
+{
+    var mailpit = builder.AddContainer("altered-mailpit", "axllent/mailpit", "latest")
+        .WithEndpoint(port: 1025, targetPort: 1025, name: "smtp")
+        .WithHttpEndpoint(port: 8025, targetPort: 8025, name: "http")
+        .WithHttpHealthCheck("/livez", endpointName: "http")
+        .WithUrl(tlsEnabled ? "https://mail.altered.local.gd/" : "http://localhost:8025/", "mailpit");
+
+    mailpitResource = mailpit.Resource;
+}
+
+// ===========================================================================
+// auth — Keycloak (local), built from AlteredAuth/build/Dockerfile (`final` stage:
+// optimized Postgres 15 build + custom validators + Altered themes).
+// Imports AlteredAuth/dev/realm-export.json on first boot into an empty Postgres DB.
+// NOTE: after editing realm-export.json, remove volume `altered-auth-pg-data` to re-import.
+//
+// One URL for everyone — https://auth.altered.local.gd (or http://auth.altered.local.gd:18080
+// when Tls:Enabled=false) — so browser login/consent, token "iss", server-side JWKS, and
+// OAuth redirects all agree without editing the host's hosts file.
+// ===========================================================================
 if (Enabled("auth"))
 {
     var authRepo = Repo("AlteredAuth");
 
+    var (authPg, authDb) = AddServicePostgres("auth", "altered-auth-db", "keycloak", userName: "keycloak", imageTag: "15");
+
     authApp = builder.AddDockerfile("altered-auth", Path.Combine(authRepo, "build"))
-        .WithArgs("start-dev", "--import-realm")
-        // Publish on 0.0.0.0 (bypassing the Aspire 127.0.0.1 proxy) so the API
-        // containers can reach Keycloak via the host gateway. Host port 18080 (not
-        // the common 8080) to avoid clashing with other local projects.
+        .WithArgs("start", "--optimized", "--import-realm")
+        // Keep direct publish on 0.0.0.0:18080 for Tls:Enabled=false fallback and host tools.
         .WithContainerRuntimeArgs("-p", "0.0.0.0:18080:8080")
-        .WithEnvironment("KC_DB", "dev-file")               // matches the dev image's baked build (prod image bakes postgres)
+        .WithEnvironment("KC_DB", "postgres")
+        .WithEnvironment("KC_DB_URL_HOST", "altered-auth-pg")
+        .WithEnvironment("KC_DB_URL_PORT", "5432")
+        .WithEnvironment("KC_DB_URL_DATABASE", "keycloak")
+        .WithEnvironment("KC_DB_USERNAME", "keycloak")
+        .WithEnvironment("KC_DB_PASSWORD", "altereddev")
         .WithEnvironment("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
         .WithEnvironment("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
         .WithEnvironment("KC_HTTP_ENABLED", "true")
         .WithEnvironment("KC_HEALTH_ENABLED", "true")
         .WithEnvironment("KC_HOSTNAME", AuthUrl)
+        .WithEnvironment("KC_HOSTNAME_ADMIN", AuthUrl)
         .WithEnvironment("KC_HOSTNAME_BACKCHANNEL_DYNAMIC", "true")
-        // Keep theme/template hot-reload (what start-dev used to give us): these are
-        // RUNTIME options, so they work under `start --optimized`. Combined with the
-        // themes bind-mount below, edits to the Altered themes show up without a
-        // restart or image rebuild.
+        // Keep theme/template hot-reload under `start --optimized`.
         .WithEnvironment("KC_SPI_THEME_CACHE_THEMES", "false")
         .WithEnvironment("KC_SPI_THEME_CACHE_TEMPLATES", "false")
         .WithEnvironment("KC_SPI_THEME_STATIC_MAX_AGE", "-1")
-        // Health: Keycloak's management interface (port 9000, enabled by
-        // KC_HEALTH_ENABLED) serves /health/ready, which only returns 200 once the
-        // server is up AND the realm import has finished. Expose it as an Aspire
-        // endpoint and health-check it, so the dashboard shows the resource as
-        // healthy only when it's truly ready (and WaitFor dependencies wait).
         .WithHttpEndpoint(targetPort: 9000, name: "management")
         .WithHttpHealthCheck("/health/ready", endpointName: "management")
         .WithBindMount(
             Path.Combine(authRepo, "dev", "realm-export.json"),
             "/opt/keycloak/data/import/realm-export.json",
             isReadOnly: true)
-        // Live theme editing: mount the host themes over the baked copy so changes
-        // are read straight from disk (theme cache is disabled above).
         .WithBindMount(
             Path.Combine(authRepo, "build", "themes"),
             "/opt/keycloak/themes",
             isReadOnly: true)
-        // Dashboard links (we publish via -p, so Aspire has no endpoint to show).
+        .WaitFor(authDb)
         .WithUrl($"{AuthUrl}/realms/players/account/", "edit profile")
         .WithUrl($"{AuthUrl}/admin/", "admin");
+
+    if (tlsEnabled)
+    {
+        authApp.WithEnvironment("KC_PROXY_HEADERS", "xforwarded");
+    }
+
+    if (mailpitResource is not null)
+    {
+        // Edge only: SMTP is only used when sending mail, never at Keycloak startup.
+        authApp.WithReferenceRelationship(mailpitResource);
+    }
+
+    authPg.WithParentRelationship(authApp.Resource);
 }
 
 // ===========================================================================
 // decks-api — altered-core-decks-api (local). Symfony/FrankenPHP, own Postgres.
 // Validates Keycloak JWTs (iss must match AuthUrl) and reads cards from prod.
 // ===========================================================================
-// No trailing slash: both decks-api and collection-api build cards URLs as
-// ALTERED_CORE_URL . "/api/cards/..." — a trailing slash here yields a double
-// slash ("//api/cards/batch") that the prod cards server 404s.
-const string CardsProdUrl = "https://cards.alteredcore.org";
-
-// altered-draft, which decks-api calls back to validate sealed decks against the
-// player's pool (SealedFormatValidator -> GET /api/tournament-pool-by-deck). It is not
-// an Aspire resource: it runs on the host via its own `make dev` (API on :8080), reached
-// from the container through the host gateway. Override via appsettings.Local.json
-// ("AlteredDraftUrl"), e.g. to target another port. No trailing slash.
-var alteredDraftUrl = builder.Configuration["AlteredDraftUrl"] ?? "http://host.docker.internal:8080";
-
 if (Enabled("decks"))
 {
     var decksRepo = Repo("altered-core-decks-api");
 
-    var decksPgPassword = builder.AddParameter("altered-decks-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter")); // dev secret — keep it out of the graph
-    var decksPg = builder.AddPostgres("altered-decks-pg", password: decksPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-decks-pg-data"); // persist the DB across restarts
-    // AddDatabase auto-creates the DB on the server; we hide its node so only the
-    // Postgres instance shows in the graph (the database stays fully functional).
-    var decksDb = decksPg.AddDatabase("altered-deck", "altered_deck")
-        .WithInitialState(Hidden("Database"));
+    var (decksPg, decksDb) = AddServicePostgres("decks", "altered-deck", "altered_deck");
 
-    // decks-api wants a libpq URL; the host is the postgres resource's network
-    // alias (resource name) on the Aspire network, internal port 5432.
     const string decksDbUrl =
-        "postgresql://postgres:altereddev@altered-decks-pg:5432/altered_deck?serverVersion=16&charset=utf8";
+        "postgresql://postgres:altereddev@altered-decks-pg:5432/altered_deck?serverVersion=17&charset=utf8";
 
     var decksApi = builder.AddDockerfile("altered-decks-api", decksRepo, "Dockerfile", stage: "frankenphp_dev")
         .WithBindMount(decksRepo, "/app")
-        // Keep vendor/ in a container-managed volume (not the host's, which may be
-        // incomplete on Windows). The dev image bakes no vendor, so the entrypoint
-        // runs "composer install" into this volume on first start.
         .WithVolume("altered-decks-api-vendor", "/app/vendor")
         .WithHttpEndpoint(port: 8001, targetPort: 80, name: "http")
-        // Resolve the Keycloak host to the host gateway from inside the container
-        // (overriding the public *.local.gd -> 127.0.0.1 record), so decks reaches
-        // Keycloak (published on 0.0.0.0:8080) at the same URL the browser uses.
-        .WithContainerRuntimeArgs("--add-host", "auth.altered.local.gd:host-gateway")
         .WithEnvironment("APP_ENV", "dev")
         .WithEnvironment("APP_SECRET", "c869928bd9fb7963519fc0d4bdb1501d80707aa1f4947d583e4e6d0cd06bbcb8")
         .WithEnvironment("SERVER_NAME", ":80")
-        .WithEnvironment("DEFAULT_URI", "http://decks.dev.localhost:8001")
+        .WithEnvironment("DEFAULT_URI", tlsEnabled ? "https://decks.altered.local.gd" : "http://decks.dev.localhost:8001")
         .WithEnvironment("DATABASE_URL", decksDbUrl)
-        .WithEnvironment("CORS_ALLOW_ORIGIN", "^https?://([a-z0-9-]+\\.)*(localhost|127\\.0\\.0\\.1|dev\\.localhost)(:[0-9]+)?$")
+        .WithEnvironment("CORS_ALLOW_ORIGIN", "^https?://([a-z0-9-]+\\.)*(localhost|127\\.0\\.0\\.1|dev\\.localhost|altered\\.local\\.gd)(:[0-9]+)?$")
         .WithEnvironment("KEYCLOAK_BASE_URL", AuthUrl)
         .WithEnvironment("KEYCLOAK_REALM", "players")
         .WithEnvironment("KEYCLOAK_CLIENT_ID", "toxicity-deckbuilder")
         .WithEnvironment("KEYCLOAK_CLIENT_SECRET", "dev-toxicity-deckbuilder-secret")
         .WithEnvironment("DEV_AUTH_ENABLED", "true")
         .WithEnvironment("ALTERED_CORE_URL", CardsProdUrl)
-        // Sealed-deck validation calls back to altered-draft (see alteredDraftUrl above).
-        // host.docker.internal already resolves on Docker Desktop; the explicit mapping
-        // makes it work on Linux engines too.
         .WithContainerRuntimeArgs("--add-host", "host.docker.internal:host-gateway")
         .WithEnvironment("ALTERED_DRAFT_URL", alteredDraftUrl)
-        // Mercure (Caddy module) needs its JWT keys present to boot.
         .WithEnvironment("MERCURE_PUBLISHER_JWT_KEY", "!ChangeThisMercureHubJWTSecretKey!")
         .WithEnvironment("MERCURE_SUBSCRIBER_JWT_KEY", "!ChangeThisMercureHubJWTSecretKey!")
         .WithEnvironment("MERCURE_PUBLISHER_JWT_ALG", "HS256")
         .WithEnvironment("MERCURE_SUBSCRIBER_JWT_ALG", "HS256")
-        // Recent frankenphp images ship a Mercure that rejects the Caddyfile's legacy
-        // publisher_jwt/subscriber_jwt directives unless compatibility mode is opted into
-        // (otherwise Caddy exits on boot).
         .WithEnvironment("MERCURE_EXTRA_DIRECTIVES", "protocol_version_compatibility 8")
         .WithReference(decksDb)
         .WaitFor(decksDb)
-        // Dashboard links: a friendly *.local.gd host (resolves to 127.0.0.1 ->
-        // the Aspire proxy on :8001) plus a direct link to the admin login.
-        .WithUrl("http://decks.altered.local.gd:8001/admin/login", "admin");
+        .WithUrl(tlsEnabled ? "https://decks.altered.local.gd/admin/login" : "http://decks.altered.local.gd:8001/admin/login", "admin");
 
+    WithLocalTlsTrust(decksApi);
     decksApp = decksApi;
-
-    // Group the Postgres server (and its hidden DB) under the API in the dashboard's
-    // Resources tree, and render the API->DB edge in the graph. The DB node itself is
-    // hidden, so parenting the visible *server* is what links/groups them.
     decksPg.WithParentRelationship(decksApi.Resource);
 
-    // Auto-seed dev admins so they survive a DB reset and a fresh start: an
-    // idempotent UPSERT keyed on the user's FIXED Keycloak id (= JWT "sub"). It
-    // runs in-process from the AppHost (no extra container, so nothing shows up in
-    // the dashboard masquerading as an app) once decks-api reports ready — its
-    // entrypoint has applied the migrations, so the "user" table exists. Re-runs on
-    // every start; ON CONFLICT keeps it a no-op when the row already exists (e.g.
-    // created by a real login). Add rows here for more admins (e.g. bob = 2222...).
     const string adminSeedSql =
         "INSERT INTO \"user\" (id, keycloak_id, email, username, created_at, is_admin) " +
         "VALUES (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'alice@example.test', 'alice', now(), true) " +
@@ -255,77 +450,36 @@ if (Enabled("decks"))
 
     decksApi.OnResourceReady(async (_, _, ct) =>
     {
-        // Resolved from the AppHost process, this connection string points at the
-        // Postgres container's host-mapped port, so we can reach it directly.
         var connectionString = await decksDb.Resource.ConnectionStringExpression.GetValueAsync(ct);
-
-        // decks-api applies migrations in its entrypoint asynchronously, so the
-        // "user" table may not exist the instant the container reports ready —
-        // retry briefly before giving up.
-        const int maxAttempts = 10;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        await SeedAdminWithRetryAsync("decks", async token =>
         {
-            try
-            {
-                await using var conn = new NpgsqlConnection(connectionString);
-                await conn.OpenAsync(ct);
-                await using var cmd = new NpgsqlCommand(adminSeedSql, conn);
-                await cmd.ExecuteNonQueryAsync(ct);
-                Console.WriteLine("[altered] decks admin seed applied.");
-                return;
-            }
-            catch (Exception ex)
-            {
-                if (attempt == maxAttempts)
-                {
-                    Console.WriteLine($"[altered] decks admin seed FAILED after {maxAttempts} attempts ({ex.Message}).");
-                    return;
-                }
-                Console.WriteLine($"[altered] decks admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
-                await Task.Delay(TimeSpan.FromSeconds(3), ct);
-            }
-        }
+            await using var conn = new NpgsqlConnection(connectionString);
+            await conn.OpenAsync(token);
+            await using var cmd = new NpgsqlCommand(adminSeedSql, conn);
+            await cmd.ExecuteNonQueryAsync(token);
+        }, ct);
     });
 }
 
 // ===========================================================================
-// cardapi — CardApi (local). C# (.NET 11) referential of every card (sets, families,
-// prints, uniques, effect texts, lore), formats and ban lists, Frontier pools, Deckfmt
-// tables, search index builds. Own Postgres. Built from the repo's build/Dockerfile `app`
-// stage (compiled, no source bind mount: restart the resource to rebuild). Nothing goes
-// to GitHub or to object storage:
-//   - Seed: `altered-cardapi-seed`, a one-shot run of the same image, fills an empty DB
-//     from the latest CardsData release (public repo, highest vN tag; CardApi:SeedTag
-//     pins one), copies that release into the cardsdata volume and, into an empty public
-//     directory, the published pools, manifest and deck-formats.json. On later starts the
-//     DB holds cards and it exits at once. To start over: remove the
-//     altered-cardapi-pg-data and altered-cardapi-cardsdata volumes.
-//   - Releases: written to the `altered-cardapi-cardsdata` volume (CardsData:Directory,
-//     the latest release only), never pushed.
-//   - Public bucket: the host directory .data/cardapi/public (CardApi's
-//     Storage:Buckets:public:Directory), served at http://altered-cardapi:8080/storage/public.
-//     DeckApi reads deck-formats.json and the manifest from there; the uniques API loads
-//     the index and the formats from the same directory, when CardApi published them
-//     (checked at AppHost start: restart the AppHost after the first publication).
-//   - Admin endpoints: X-Api-Key: dev-admin-key (+ X-Actor).
-// The checkout may live outside ReposDirectory: RepoPaths:CardApi in appsettings.Local.json.
+// cardapi — CardApi (local). C# (.NET 11) referential of every card, formats,
+// ban lists, Frontier pools, Deckfmt tables, and search index builds.
+// Migrations run via one-shot `altered-cardapi-migrations`; seed runs via
+// `altered-cardapi-seed`. Uses SeaweedFS S3 when S3:Enabled=true (omitting
+// Storage__Buckets__public__Directory so S3ObjectStore is selected); local
+// disk directory fallback when S3:Enabled=false.
 // ===========================================================================
 if (Enabled("cardapi"))
 {
     var cardApiRepo = Repo("CardApi");
-    cardApiPublicDir = Path.Combine(appHostDir, ".data", "cardapi", "public");
-    Directory.CreateDirectory(cardApiPublicDir);
 
-    var cardApiPgPassword = builder.AddParameter("altered-cardapi-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var cardApiPg = builder.AddPostgres("altered-cardapi-pg", password: cardApiPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-cardapi-pg-data");
-    var cardApiDb = cardApiPg.AddDatabase("altered-cardapi-db", "cardapi")
-        .WithInitialState(Hidden("Database"));
+    var (cardApiPg, cardApiDb) = AddServicePostgres("cardapi", "altered-cardapi-db", "cardapi");
     const string cardApiConnection = "Host=altered-cardapi-pg;Port=5432;Database=cardapi;Username=postgres;Password=altereddev";
 
-    // Same image as the app (cached layers: the second build is immediate); clones CardsData itself (public repo).
+    var cardApiMigrations = builder.AddDockerfile("altered-cardapi-migrations", cardApiRepo, "build/Dockerfile", stage: "migrations")
+        .WithArgs("--connection", cardApiConnection)
+        .WaitFor(cardApiDb);
+
     var seedArgs = new List<string> { "import-cardsdata", "--release" };
     if (builder.Configuration["CardApi:SeedTag"] is { Length: > 0 } seedTag) seedArgs.Add(seedTag);
     seedArgs.Add("--if-empty");
@@ -334,114 +488,120 @@ if (Enabled("cardapi"))
         .WithEnvironment("ConnectionStrings__cards", cardApiConnection)
         .WithEnvironment("CardsData__Directory", "/data/cardsdata")
         .WithVolume("altered-cardapi-cardsdata", "/data/cardsdata")
-        // An empty public directory receives the release's published pools, manifest and deck-formats.json.
-        .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
-        .WithBindMount(cardApiPublicDir, "/data/public")
-        .WaitFor(cardApiDb);
+        .WaitFor(cardApiDb)
+        .WaitForCompletion(cardApiMigrations);
+
+    // SearchApi branch or commit whose cli-indexer the image builds, while SearchApi's main lacks index-core/src/overlay.rs
+    var indexerRef = builder.Configuration["CardApi:IndexerRef"]?.Trim();
+    if (!string.IsNullOrWhiteSpace(indexerRef)) cardApiSeed.WithBuildArg("INDEXER_REF", indexerRef);
+
+    WithCardApiPublicStorage(cardApiSeed, waitForS3Init: true);
+
+    WithLocalTlsTrust(cardApiSeed, addS3Host: true, addAuthHost: false);
 
     var cardApi = builder.AddDockerfile("altered-cardapi", cardApiRepo, "build/Dockerfile", stage: "app")
-        // Host port 8008: 8001-8007 are decks, collection, ownership, uniques-ui, uniques, deckapi, bga.
         .WithHttpEndpoint(port: 8008, targetPort: 8080, name: "http")
         .WithEnvironment("ConnectionStrings__cards", cardApiConnection)
-        .WithEnvironment("Database__MigrateOnStartup", "true")
+        .WithEnvironment("Database__MigrateOnStartup", "false")
         .WithEnvironment("ApiKeys__Admin", "dev-admin-key")
         .WithEnvironment("CardsData__Directory", "/data/cardsdata")
         .WithVolume("altered-cardapi-cardsdata", "/data/cardsdata")
-        .WithEnvironment("Storage__Buckets__public__Directory", "/data/public")
-        .WithEnvironment("Storage__Buckets__public__PublicUrl", CardApiPublicStorageUrl)
-        .WithBindMount(cardApiPublicDir, "/data/public")
-        // Notified after a formats publication / season switch, and probed for a published pool.
-        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
+        .WithEnvironment("Storage__Buckets__cdn__Directory", "/data/cdn")
+        .WithEnvironment("Storage__Buckets__cdn__PublicUrl", CardApiCdnPublicUrl)
+        .WithEnvironment("Cdn__Directory", "/data/cdn")
+        .WithEnvironment("Cdn__PublicUrl", CardApiCdnPublicUrl)
+        .WithBindMount(cardApiCdnDir, "/data/cdn")
+        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? DeckApiInternalUrl : "")
         .WithEnvironment("DeckApi__MaintenanceKey", "dev-maintenance-key")
-        .WithEnvironment("SearchApi__BaseUrl", Enabled("uniques") ? "http://altered-uniques-api:8080" : "")
+        .WithEnvironment("SearchApi__BaseUrl", Enabled("uniques") ? searchUrl : "")
+        .WithEnvironment("SearchApi__ReloadKey", "dev-reload-key")
+        .WaitFor(cardApiDb)
+        .WaitForCompletion(cardApiMigrations)
         .WaitForCompletion(cardApiSeed)
         .WithHttpHealthCheck("/healthz")
-        .WithUrl("http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
-        .WithUrl("http://cardapi.altered.local.gd:8008/api/formats", "formats");
+        .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/referentials" : "http://cardapi.altered.local.gd:8008/api/referentials", "referentials")
+        .WithUrl(tlsEnabled ? "https://cardapi.altered.local.gd/api/formats" : "http://cardapi.altered.local.gd:8008/api/formats", "formats");
+    if (!string.IsNullOrWhiteSpace(indexerRef)) cardApi.WithBuildArg("INDEXER_REF", indexerRef);
+
+    WithCardApiPublicStorage(cardApi, includeCdnBackup: true);
+
+    WithLocalTlsTrust(cardApi, addS3Host: true);
+
+    var localIndexerBinDir = Path.Combine(appHostDir, ".data", "bin");
+    if (File.Exists(Path.Combine(localIndexerBinDir, "cli-indexer")))
+    {
+        cardApi.WithBindMount(localIndexerBinDir, "/local-bin", isReadOnly: true)
+            .WithEnvironment("SearchIndex__IndexerPath", "/local-bin/cli-indexer");
+        Console.WriteLine($"[altered] cardapi: using local cli-indexer from {localIndexerBinDir}");
+    }
 
     cardApiPg.WithParentRelationship(cardApi.Resource);
+    cardApiMigrations.WithParentRelationship(cardApi.Resource);
     cardApiSeed.WithParentRelationship(cardApi.Resource);
     cardApiResource = cardApi.Resource;
+    cardApiApp = cardApi;
+    cardApiSeedApp = cardApiSeed;
 
     var publishedIndex = File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst"));
     var publishedFormats = File.Exists(Path.Combine(cardApiPublicDir, "manifest.json"));
-    Console.WriteLine($"[altered] cardapi: public directory {cardApiPublicDir} (index: {(publishedIndex ? "published" : "none yet")}, formats manifest: {(publishedFormats ? "published" : "none yet")}).");
+    Console.WriteLine($"[altered] cardapi: public directory {cardApiPublicDir} (index: {(publishedIndex ? "published" : "none yet")}, formats manifest: {(publishedFormats ? "published" : "none yet")}, storage: {(s3Enabled ? "seaweedfs" : "disk")}).");
 }
 
 // ===========================================================================
-// deckapi — DeckApi (local). C# (.NET 10) replacement of the PHP decks-api, the decks
-// API altered-draft uses in prod. Own Postgres. Built from the repo's build/Dockerfile
-// `app` stage (compiled, no source bind mount: restart the resource to rebuild), run in
-// Development so it applies its EF migrations on startup, accepts plain-HTTP Keycloak
-// metadata and the HS256 dev tokens (Auth:DevSigningKey).
-//   - Keycloak: the local realm. Tokens need the read-decks / write-deck scopes, which
-//     the realm grants to every client as default optional scopes.
-//   - Cards: the prod uniques-search-api (public). The local `uniques` service serves
-//     the same prod index, but its first cargo build is slow and DeckApi loads its
-//     catalog at boot. Override with "DeckApi:UniquesSearchUrl" in appsettings.Local.json.
-//   - Legacy sync: when `decks` is enabled, DeckApi replays its writes on the LOCAL PHP
-//     decks-api and pulls the decks changed there, like prod does with
-//     decks.alteredcore.org. Both validate the same local tokens (DeckApi forwards the
-//     caller's bearer). Never the prod one: it rejects local tokens and must not get
-//     test writes.
-//   - Sealed pools: altered-draft on the host (alteredDraftUrl, see decks).
+// deckapi — DeckApi (local). C# (.NET 10) replacement of the PHP decks-api.
+// Runs EF migrations via one-shot `altered-deckapi-migrations` and uses
+// ASPNETCORE_ENVIRONMENT=Production when Tls:Enabled=true.
 // ===========================================================================
 if (Enabled("deckapi"))
 {
     var deckApiRepo = Repo("DeckApi");
 
-    var deckApiPgPassword = builder.AddParameter("altered-deckapi-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var deckApiPg = builder.AddPostgres("altered-deckapi-pg", password: deckApiPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-deckapi-pg-data");
-    var deckApiDb = deckApiPg.AddDatabase("altered-deckapi-db", "deckapi")
-        .WithInitialState(Hidden("Database"));
+    var (deckApiPg, deckApiDb) = AddServicePostgres("deckapi", "altered-deckapi-db", "deckapi");
+    const string deckApiConnection = "Host=altered-deckapi-pg;Port=5432;Database=deckapi;Username=postgres;Password=altereddev";
+
+    var deckApiMigrations = builder.AddDockerfile("altered-deckapi-migrations", deckApiRepo, "build/Dockerfile", stage: "migrations")
+        .WithArgs("--connection", deckApiConnection)
+        .WaitFor(deckApiDb);
 
     var deckApi = builder.AddDockerfile("altered-deckapi", deckApiRepo, "build/Dockerfile", stage: "app")
-        // Host port 8006: 8001-8005 are decks, collection, ownership, uniques-ui, uniques.
         .WithHttpEndpoint(port: 8006, targetPort: 8080, name: "http")
-        .WithContainerRuntimeArgs("--add-host", "auth.altered.local.gd:host-gateway")
         .WithContainerRuntimeArgs("--add-host", "host.docker.internal:host-gateway")
-        .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", tlsEnabled ? "Production" : "Development")
         .WithEnvironment("ConnectionStrings__decks", deckApiDb)
-        .WithEnvironment("Database__MigrateOnStartup", "true")
+        .WithEnvironment("Database__MigrateOnStartup", "false")
         .WithEnvironment("Keycloak__BaseUrl", AuthUrl)
         .WithEnvironment("Keycloak__Realm", "players")
         .WithEnvironment("Auth__RequireDeckScopes", "true")
-        .WithEnvironment("UniquesSearch__BaseUrl", builder.Configuration["DeckApi:UniquesSearchUrl"] ?? "https://search.altered.re")
+        .WithEnvironment("UniquesSearch__BaseUrl", builder.Configuration["DeckApi:UniquesSearchUrl"] ?? searchUrl)
         .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
-        // Container-network alias of the local PHP decks-api (see the header); empty disables the sync.
         .WithEnvironment("Legacy__BaseUrl", Enabled("decks") ? "http://altered-decks-api" : "")
-        // The PHP dev server can take a few seconds on a cold Symfony cache (prod default: 2 s).
         .WithEnvironment("Legacy__TimeoutMs", "5000")
-        .WithEnvironment("GameApi__BaseUrl", "")
+        .WithEnvironment("GameApi__BaseUrl", Enabled("gameapi") ? "http://altered-gameapi:8080" : "")
+        .WithEnvironment("GameApi__ApiKey", "dev-gameapi-deckapi-key")
         .WithEnvironment("ApiKeys__Maintenance", "dev-maintenance-key")
         .WithEnvironment("ApiKeys__Bga", "dev-bga-key")
-        // Format rules and the formats manifest published by the local CardApi (embedded rules until
-        // CardApi publishes deck-formats.json; it calls the reload endpoint when it does).
-        .WithEnvironment("Formats__ConfigUrl", Enabled("cardapi") ? $"{CardApiStorageUrl}/deck-formats.json" : "")
-        .WithEnvironment("Formats__ManifestUrl", Enabled("cardapi") ? $"{CardApiStorageUrl}/manifest.json" : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/manifest.json")
-        // DeckApi does not wait for CardApi (its first seed takes minutes): it reads the rules again every 30 s
-        // (prod: 5 min), so it switches from its embedded rules shortly after the seed.
-        .WithEnvironment("Formats__ConfigRefreshSeconds", Enabled("cardapi") ? "30" : "300")
+        .WithEnvironment("ApiKeys__Lobby", DeckApiLobbyKey)
+        .WithEnvironment("Formats__ConfigUrl", s3Enabled || Enabled("cardapi") ? $"{formatsBucketBaseUrl}/deck-formats.json" : "")
+        .WithEnvironment("Formats__ManifestUrl", formatsManifestUrl)
+        .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
+        .WithEnvironment("Formats__ConfigRefreshSeconds", (s3Enabled || Enabled("cardapi")) ? "30" : "300")
         .WithReference(deckApiDb)
         .WaitFor(deckApiDb)
+        .WaitForCompletion(deckApiMigrations)
         .WithHttpHealthCheck("/healthz")
-        .WithUrl("http://deckapi.altered.local.gd:8006/api/formats", "formats");
+        .WithUrl(tlsEnabled ? "https://deckapi.altered.local.gd/api/formats" : "http://deckapi.altered.local.gd:8006/api/formats", "formats");
 
-    // Start after Keycloak (JWKS) when it's enabled. Edge only to the PHP decks-api:
-    // the legacy sync is best-effort (pending writes are retried on the next listing).
+    WithLocalTlsTrust(deckApi, addS3Host: true);
+
     if (authApp is not null) deckApi.WaitFor(authApp);
+    WaitForFormatsSeed(deckApi);
     if (decksApp is not null) deckApi.WithReferenceRelationship(decksApp.Resource);
-    if (cardApiResource is not null) deckApi.WithReferenceRelationship(cardApiResource);
 
     deckApiPg.WithParentRelationship(deckApi.Resource);
+    deckApiMigrations.WithParentRelationship(deckApi.Resource);
     deckApiResource = deckApi.Resource;
+    deckApiApp = deckApi;
 
-    // Alice as a DeckApi admin (GET /api/admin/*), keyed on her fixed Keycloak id — same
-    // idempotent UPSERT as the decks seed. DeckApi migrates before it starts listening,
-    // so the users table exists once the health check passes.
     const string deckApiAdminSeedSql =
         "INSERT INTO users (id, keycloak_id, email, username, created_at, is_admin) " +
         "VALUES (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'alice@example.test', 'alice', now(), true) " +
@@ -450,508 +610,274 @@ if (Enabled("deckapi"))
     deckApi.OnResourceReady(async (_, _, ct) =>
     {
         var connectionString = await deckApiDb.Resource.ConnectionStringExpression.GetValueAsync(ct);
-        try
+        await SeedAdminWithRetryAsync("deckapi", async token =>
         {
             await using var conn = new NpgsqlConnection(connectionString);
-            await conn.OpenAsync(ct);
+            await conn.OpenAsync(token);
             await using var cmd = new NpgsqlCommand(deckApiAdminSeedSql, conn);
-            await cmd.ExecuteNonQueryAsync(ct);
-            Console.WriteLine("[altered] deckapi admin seed applied.");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[altered] deckapi admin seed FAILED ({ex.Message}).");
-        }
+            await cmd.ExecuteNonQueryAsync(token);
+        }, ct, maxAttempts: 1);
     });
 }
 
 // ===========================================================================
 // collection-api — altered-core-collection-api (local). Symfony/API Platform on
-// FrankenPHP + Postgres. Validates Keycloak JWTs via the realm JWKS only — no
-// client/secret, no audience/issuer check (see KeycloakJwtDecoder) — so it accepts
-// any token signed by the local realm (e.g. one minted for the website). Reads
-// cards from prod. The FrankenPHP Dockerfile lives in this repo (collection/)
-// because the upstream repo ships none; the source is bind-mounted at runtime.
+// FrankenPHP + Postgres.
 // ===========================================================================
 if (Enabled("collection"))
 {
     var collectionRepo = Repo("altered-core-collection-api");
 
-    var collectionPgPassword = builder.AddParameter("altered-collection-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter")); // dev secret — keep it out of the graph
-    var collectionPg = builder.AddPostgres("altered-collection-pg", password: collectionPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-collection-pg-data");
-    var collectionDb = collectionPg.AddDatabase("altered-collection", "altered_collection")
-        .WithInitialState(Hidden("Database")); // hide the DB node; instance stays visible
+    var (collectionPg, collectionDb) = AddServicePostgres("collection", "altered-collection", "altered_collection");
 
     const string collectionDbUrl =
-        "postgresql://postgres:altereddev@altered-collection-pg:5432/altered_collection?serverVersion=16&charset=utf8";
+        "postgresql://postgres:altereddev@altered-collection-pg:5432/altered_collection?serverVersion=17&charset=utf8";
 
-    collectionApp = builder.AddDockerfile(
+    var collectionApi = builder.AddDockerfile(
             "altered-collection-api", Path.Combine(appHostDir, "collection"), "Dockerfile", stage: "frankenphp_dev")
         .WithBindMount(collectionRepo, "/app")
-        // vendor/ in a container-managed volume; the dev entrypoint runs composer
-        // install into it on first start (the host vendor may be incomplete on
-        // Windows).
         .WithVolume("altered-collection-api-vendor", "/app/vendor")
         .WithHttpEndpoint(port: 8002, targetPort: 80, name: "http")
-        // Reach Keycloak (published on 0.0.0.0:18080) from inside the container at
-        // the same URL the browser uses, so JWKS fetches resolve to the host
-        // gateway rather than the container itself.
-        .WithContainerRuntimeArgs("--add-host", "auth.altered.local.gd:host-gateway")
         .WithEnvironment("APP_ENV", "dev")
         .WithEnvironment("APP_SECRET", "ead983759a87835cc8a76efda0a01149")
         .WithEnvironment("SERVER_NAME", ":80")
-        .WithEnvironment("DEFAULT_URI", "http://collection.dev.localhost:8002")
+        .WithEnvironment("DEFAULT_URI", tlsEnabled ? "https://collection.altered.local.gd" : "http://collection.dev.localhost:8002")
         .WithEnvironment("DATABASE_URL", collectionDbUrl)
-        .WithEnvironment("CORS_ALLOW_ORIGIN", "^https?://([a-z0-9-]+\\.)*(localhost|127\\.0\\.0\\.1|dev\\.localhost)(:[0-9]+)?$")
+        .WithEnvironment("CORS_ALLOW_ORIGIN", "^https?://([a-z0-9-]+\\.)*(localhost|127\\.0\\.0\\.1|dev\\.localhost|altered\\.local\\.gd)(:[0-9]+)?$")
         .WithEnvironment("KEYCLOAK_BASE_URL", AuthUrl)
         .WithEnvironment("KEYCLOAK_REALM", "players")
-        // CLIENT_ID/SECRET are unused by the JWKS-only validator; set for parity
-        // with the app's .env so nothing looks misconfigured.
         .WithEnvironment("KEYCLOAK_CLIENT_ID", "altered-collection")
         .WithEnvironment("KEYCLOAK_CLIENT_SECRET", "dev-altered-collection-secret")
         .WithEnvironment("DEV_AUTH_ENABLED", "true")
         .WithEnvironment("ALTERED_CORE_URL", CardsProdUrl)
-        // The bundled Caddyfile declares a mercure directive (unused here — no
-        // Mercure bundle) that still needs its JWT keys present to boot.
         .WithEnvironment("MERCURE_PUBLISHER_JWT_KEY", "!ChangeThisMercureHubJWTSecretKey!")
         .WithEnvironment("MERCURE_SUBSCRIBER_JWT_KEY", "!ChangeThisMercureHubJWTSecretKey!")
         .WithEnvironment("MERCURE_PUBLISHER_JWT_ALG", "HS256")
         .WithEnvironment("MERCURE_SUBSCRIBER_JWT_ALG", "HS256")
-        // Recent frankenphp images ship a Mercure that rejects the Caddyfile's legacy
-        // publisher_jwt/subscriber_jwt directives unless compatibility mode is opted into
-        // (otherwise Caddy exits on boot).
         .WithEnvironment("MERCURE_EXTRA_DIRECTIVES", "protocol_version_compatibility 8")
         .WithReference(collectionDb)
         .WaitFor(collectionDb);
 
-    // Group the Postgres server (and its hidden DB) under the API — see decks.
-    collectionPg.WithParentRelationship(collectionApp.Resource);
+    WithLocalTlsTrust(collectionApi);
+    collectionPg.WithParentRelationship(collectionApi.Resource);
 }
 
 // ===========================================================================
 // ownership — AlteredOwnership (local). ASP.NET Core (.NET 10) SPA + minimal API,
-// own Postgres + Redis (session ticket store / output cache). Built from the repo's
-// build/Dockerfile `app` stage (the compiled, published server — no source bind
-// mount). Runs with ASPNETCORE_ENVIRONMENT=Development so it (a) applies EF Core
-// migrations on startup, (b) maps the /health endpoint, and (c) accepts plain-HTTP
-// Keycloak metadata + http cookies (prod requires HTTPS). Auth is OIDC code flow
-// via the confidential "ownership-frontend" client; like decks/website it reaches
-// Keycloak server-side at the public *.local.gd URL, so it needs the host-gateway
-// override. Cards metadata is read from prod (matches decks/collection).
+// own Postgres + Redis 7. Runs migrations via one-shot `altered-ownership-migrations`.
+// NOTE: /health is only mapped in Development (AlteredOwnership.Server/Extensions.cs:113),
+// so Production health-checks `/` instead.
 // ===========================================================================
 if (Enabled("ownership"))
 {
     var ownershipRepo = Repo("AlteredOwnership");
 
-    var ownershipPgPassword = builder.AddParameter("altered-ownership-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter")); // dev secret — keep it out of the graph
-    var ownershipPg = builder.AddPostgres("altered-ownership-pg", password: ownershipPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-ownership-pg-data");
-    // The app expects ConnectionStrings__ownershipdb; the DB name is "ownershipdb"
-    // (Program.cs / Aspire conventions). Hide the database node like the others.
-    var ownershipDb = ownershipPg.AddDatabase("altered-ownership-db", "ownershipdb")
-        .WithInitialState(Hidden("Database"));
+    var (ownershipPg, ownershipDb) = AddServicePostgres("ownership", "altered-ownership-db", "ownershipdb");
+    const string ownershipConnection = "Host=altered-ownership-pg;Port=5432;Database=ownershipdb;Username=postgres;Password=altereddev";
 
-    // Redis: session ticket store (RedisTicketStore) + output/distributed cache.
-    // Ephemeral cache, so no data volume. The app reads ConnectionStrings__cache.
-    var ownershipRedis = builder.AddRedis("altered-ownership-redis");
+    var ownershipMigrations = builder.AddDockerfile("altered-ownership-migrations", ownershipRepo, "build/Dockerfile", stage: "migrations")
+        .WithArgs("--connection", ownershipConnection)
+        .WithEnvironment("InitialAdmins__KeycloakIds", "11111111-1111-1111-1111-111111111111")
+        .WaitFor(ownershipDb);
+
+    var ownershipRedis = builder.AddRedis("altered-ownership-redis")
+        .WithImageTag("7");
 
     var ownership = builder.AddDockerfile("altered-ownership", ownershipRepo, "build/Dockerfile", stage: "app")
         .WithHttpEndpoint(port: 8003, targetPort: 8080, name: "http")
-        // Reach Keycloak (published on 0.0.0.0:18080) from inside the container at
-        // the same URL the browser uses, so OIDC discovery / token / JWKS resolve to
-        // the host gateway rather than the container itself.
-        .WithContainerRuntimeArgs("--add-host", "auth.altered.local.gd:host-gateway")
-        // Development: EF migrations on startup, /health mapped, http metadata + cookies.
-        .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
-        // Connection strings, resolved by Aspire to the container-network host/port
-        // (and generated credentials) at run time — no hardcoded URLs.
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", tlsEnabled ? "Production" : "Development")
         .WithEnvironment("ConnectionStrings__ownershipdb", ownershipDb)
         .WithEnvironment("ConnectionStrings__cache", ownershipRedis)
-        // OIDC code flow against the local realm via the confidential frontend client.
         .WithEnvironment("Keycloak__Authority", $"{AuthUrl}/realms/players")
         .WithEnvironment("Keycloak__ClientId", "ownership-frontend")
         .WithEnvironment("Keycloak__ClientSecret", "preprod-ownership-frontend-secret")
-        // AuthBase is browser-facing (CSP form-action + surfaced to the SPA), so it
-        // must be the public *.local.gd URL. ReunionWebBase is just the "back to the
-        // community site" link → point at the local website. Cards stay on prod.
+        .WithEnvironment("KeycloakAdmin__ClientId", "players-readonly-svc")
+        .WithEnvironment("KeycloakAdmin__ClientSecret", "dev-players-readonly-svc-secret")
+        .WithEnvironment("KeycloakAdmin__Realm", "players")
         .WithEnvironment("ExternalHosts__AuthBase", AuthUrl)
-        .WithEnvironment("ExternalHosts__ReunionWebBase", "http://website.altered.local.gd:18181")
+        .WithEnvironment("ExternalHosts__ReunionWebBase", websitePublicUrl)
+        .WithEnvironment("ExternalHosts__ReunionCspSource", websitePublicUrl)
         .WithEnvironment("ExternalHosts__CardsApiBase", CardsProdUrl)
-        // Bootstraps alice as an ownership admin on first migrate (SeedInitialAdmins),
-        // same fixed Keycloak id the decks/website admin seeds use — mirrors them
-        // being the conventional local admin account across every service here.
+        // Program.cs:98 calls `new Uri(externalHosts.BgaApiBase)` unconditionally — never pass empty string.
+        .WithEnvironment("ExternalHosts__BgaApiBase", Enabled("bga") ? "http://altered-bga-api:8080" : "http://localhost:8007")
+        .WithEnvironment("BgaApi__ApiKey", "dev-ownership-key")
         .WithEnvironment("InitialAdmins__KeycloakIds", "11111111-1111-1111-1111-111111111111")
         .WaitFor(ownershipDb)
         .WaitFor(ownershipRedis)
-        .WithHttpHealthCheck("/health")
-        // Friendly dashboard link (resolves to 127.0.0.1 -> the Aspire proxy on
-        // :8003); this host is among the client's seeded redirect URIs / web origins.
-        .WithUrl("http://ownership.altered.local.gd:8003/", "ownership");
+        .WaitForCompletion(ownershipMigrations)
+        .WithHttpHealthCheck(tlsEnabled ? "/" : "/health")
+        .WithUrl(tlsEnabled ? "https://ownership.altered.local.gd/" : "http://ownership.altered.local.gd:8003/", "ownership");
 
-    // Start after Keycloak (server-side OIDC) when it's enabled.
+    WithLocalTlsTrust(ownership);
     if (authApp is not null) ownership.WaitFor(authApp);
     ownershipResource = ownership.Resource;
 
-    // Group the Postgres server (and its hidden DB) + the Redis cache under the app
-    // in the dashboard's Resources tree (and render the edges in the graph) — see decks.
     ownershipPg.WithParentRelationship(ownership.Resource);
+    ownershipMigrations.WithParentRelationship(ownership.Resource);
     ownershipRedis.WithParentRelationship(ownership.Resource);
 }
 
 // ===========================================================================
-// website — alteredcore-website (local). Plain PHP 8.4 + Apache, MariaDB, no
-// build step. Wired to local Keycloak (the "main-site" client) and the local
-// decks-api; cards/cdn/collection stay on prod (not local yet). The site reads
-// plain define() constants from config.local.php (no env support), so the
-// dev-environment owns that file and bind-mounts it over the user's checkout.
-// ===========================================================================
-if (Enabled("website"))
-{
-    var websiteRepo = Repo("alteredcore-website");
-
-    // MariaDB for the website, mirroring the repo's docker-compose. The official
-    // image entrypoint creates the alteredcore user+db from the MARIADB_* vars and
-    // runs the repo's docker/init-db.sh (schema + migrations, prefix "dev_") on
-    // first init only; data persists in a named volume (wipe the volume to
-    // re-seed). We use the typed MySQL integration (so we get a real readiness
-    // health check that gates WaitFor) pointed at the mariadb image. The
-    // integration sets MYSQL_ROOT_PASSWORD from the parameter; the mariadb image
-    // treats that as a compatibility alias. Browse it via DbGate (see below).
-    var websiteDbPassword = builder.AddParameter("altered-website-db-password", "root", secret: true)
-        .WithInitialState(Hidden("Parameter")); // dev secret — keep it out of the graph
-    var websiteDb = builder.AddMySql("altered-website-db", websiteDbPassword)
-        .WithImage("mariadb", "10.11")
-        .WithEnvironment("MARIADB_DATABASE", "alteredcore")
-        .WithEnvironment("MARIADB_USER", "alteredcore")
-        .WithEnvironment("MARIADB_PASSWORD", "alteredcore")
-        .WithEnvironment("DB_PREFIX", "dev_") // consumed by docker/init-db.sh
-        .WithBindMount(Path.Combine(websiteRepo, "sql"), "/tmp/sql", isReadOnly: true)
-        .WithBindMount(
-            Path.Combine(websiteRepo, "docker", "init-db.sh"),
-            "/docker-entrypoint-initdb.d/01-schema.sh",
-            isReadOnly: true)
-        .WithDataVolume("altered-website-db-data");
-
-    // website container — built from the repo Dockerfile (php:8.4.27-apache), source
-    // bind-mounted like the compose. config.local.php is bind-mounted from the
-    // AppHost-managed dev config (overrides the user's checkout copy), which wires
-    // DB + local Keycloak + local DeckApi. Needs the same Keycloak host-gateway
-    // override as decks: the server-side OAuth code/token exchange calls Keycloak
-    // at the public *.local.gd URL, which would otherwise resolve to the container
-    // itself. Browser → website goes through the Aspire proxy on :18181, and the
-    // OAuth redirect_uri (built from the browser's Host) matches the redirect URIs
-    // seeded for the "main-site" client.
-    var website = builder.AddDockerfile("altered-website", websiteRepo)
-        .WithBindMount(websiteRepo, "/var/www/html")
-        .WithBindMount(
-            Path.Combine(appHostDir, "website", "config.local.php"),
-            "/var/www/html/config.local.php",
-            isReadOnly: true)
-        // Content parity with production, handled by the repo's own entrypoint (once
-        // per version, tracked in the settings table): AC_STACK_SEED loads the prod
-        // main menu + site name/logo (docker/stack/seed.php; its community-decks seed
-        // is best-effort — it needs Keycloak + decks-api, which we don't gate on, and
-        // retries on the next restart). AC_STACK_MIRROR copies the public content of
-        // altered.re (news + images into uploads/, pages, side menu, footer) via
-        // docker/stack/mirror-prod.php. Re-run it with --force inside the container.
-        .WithEnvironment("AC_STACK_SEED", "1")
-        .WithEnvironment("AC_STACK_MIRROR", "1")
-        // Re:Builder (Angular SPA plugin): activated by the repo's entrypoint via
-        // bin/plugins.php (idempotent, at every start). Once active, the account
-        // menu shows the « Beta Deckbuilder » toggle, which hands the decks/cards
-        // pages over to Re:Builder. Its bundle (plugins/rebuilder/dist) is not
-        // committed: build it in the checkout (cd plugins/rebuilder/app && npm ci
-        // && npm run build) — the source is bind-mounted, so no image rebuild.
-        .WithEnvironment("AC_ACTIVATE_PLUGINS", "rebuilder")
-        // Auto-activate default plugins via docker/entrypoint.sh -> bin/plugins.php activate
-        // (idempotent: installs sql/install.sql when sql_installed_at IS NULL, records the
-        // manifest version from plugin.json, and repairs existing volumes missing SQL init).
-        .WithEnvironment("AC_ACTIVATE_PLUGINS", "core-altered-cards reunion-events")
-        .WithHttpEndpoint(port: 18181, targetPort: 80, name: "http")
-        .WithUrlForEndpoint("http", url =>
-        {
-            url.DisplayText = "website";
-            url.Url = "/";
-        })
-        .WithContainerRuntimeArgs("--add-host", "auth.altered.local.gd:host-gateway")
-        // Only wait for its OWN database: the website talks to Keycloak, decks-api
-        // and collection-api server-side only when a request comes in (login, deck
-        // calls, …), never at boot — so it can start in parallel with them rather
-        // than being gated on their (slower) readiness.
-        .WaitFor(websiteDb);
-
-    // Group the MariaDB server under the website in the dashboard — see decks.
-    websiteDb.WithParentRelationship(website.Resource);
-
-    // Auto-seed alice as a website admin (mirrors the decks admin seed) so it
-    // survives a DB reset / fresh start: an idempotent UPSERT keyed on her FIXED
-    // Keycloak sub. Admin-panel access is gated on the user's GROUP
-    // (user_groups.can_access_admin), so we put her in the "Admin" group (id 1,
-    // seeded by schema.sql with all perms + can_access_admin) and set the is_admin
-    // flag too, matching the bundled local "admin" account. Runs in-process from
-    // the AppHost (no extra container, nothing masquerading as an app in the
-    // dashboard) once the DB reports ready — by then the init script has created
-    // the tables and the Admin group. ON DUPLICATE KEY keeps it a no-op once
-    // alice's row exists (e.g. created by a real Keycloak login). The table name
-    // carries the dev_ prefix this stack runs with (see website/config.local.php).
-    const string websiteAdminSeedSql =
-        "INSERT INTO dev_users (kc_sub, is_admin, group_id) " +
-        "VALUES ('11111111-1111-1111-1111-111111111111', 1, 1) " +
-        "ON DUPLICATE KEY UPDATE is_admin = 1, group_id = 1;";
-
-    websiteDb.OnResourceReady(async (_, _, ct) =>
-    {
-        // Resolved from the AppHost process, this points at the MariaDB container's
-        // host-mapped port; append the app database (the server connection string
-        // has no default schema).
-        var connectionString = await websiteDb.Resource.ConnectionStringExpression.GetValueAsync(ct)
-            + ";Database=alteredcore";
-
-        const int maxAttempts = 10;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            try
-            {
-                await using var conn = new MySqlConnection(connectionString);
-                await conn.OpenAsync(ct);
-                await using var cmd = new MySqlCommand(websiteAdminSeedSql, conn);
-                await cmd.ExecuteNonQueryAsync(ct);
-                Console.WriteLine("[altered] website admin seed applied.");
-                return;
-            }
-            catch (Exception ex)
-            {
-                if (attempt == maxAttempts)
-                {
-                    Console.WriteLine($"[altered] website admin seed FAILED after {maxAttempts} attempts ({ex.Message}).");
-                    return;
-                }
-                Console.WriteLine($"[altered] website admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
-                await Task.Delay(TimeSpan.FromSeconds(3), ct);
-            }
-        }
-    });
-}
-
-// ===========================================================================
-// uniques — uniques-search-api (local; the Altered-Re-Union fork of Taum/rust-cards-api).
-// A Rust/Axum in-memory search engine over the Altered "Unique" cards. NOTE: this is
-// NOT the prod cards API — it has its own
-// contract (/api/v2/cards, /api/v2/card/{ref}, /api/v2/effects) and only covers
-// Unique characters, so it does NOT replace ALTERED_CORE_URL/CARDS_API_URL. It's
-// the simplest service here: no DB, no Keycloak, no seed, nothing in DbGate.
+// uniques — SearchApi (local). Rust/Axum search over every card, kept in memory.
 //
-// The repo's root Dockerfile is PROD-only (a multi-stage Cloud Run build that bakes
-// the binary), so the repo ships a separate DEV image at docker/dev/Dockerfile that we
-// build and bind-mount the source into like decks/collection. Config is driven by
-// env + the app's own default.toml (config.rs honours PORT and INDEX__* env
-// overrides; per-env tomls are optional). The prebuilt index is the prod archive,
-// fetched by the binary over HTTPS at every start (INDEX__SOURCE=http). The server binds
-// 0.0.0.0:$PORT, so it's reachable on the Aspire network by its resource name —
-// future consumers (website, decks-api) can point at http://altered-uniques-api:8080
-// with no change here. CORS is already CorsLayer::permissive in the app's http.rs, so
-// even browser-direct callers (the demo-ui) work out of the box.
+// Dev Dockerfile contract (SearchApi/docker/dev/Dockerfile): the checkout is bind-mounted
+// at /app and `cargo run -p uniques-http-api --release` builds it into the target volume.
+// Listens on PORT=8080 (`GET /healthz`, `/api/v2/*`, `POST /internal/reload`); the port only
+// opens once the index is loaded.
+//
+// CardApi publishes three things to its public bucket, all picked up without a restart: the
+// format files, the full index and, between two full indexes, the overlay (`nonunique.tar.zst`).
 // ===========================================================================
 if (Enabled("uniques"))
 {
-    var uniquesRepo = Repo("uniques-search-api");
-    var uniquesIndexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
-        ? customIndexUrl
-        : "https://altered-reunion-formats-prod.s3.fr-par.scw.cloud/search/full_index.tar.zst";
+    var searchApiRepo = SearchApiRepo();
 
-    var uniquesApi = builder.AddDockerfile("altered-uniques-api", Path.Combine(uniquesRepo, "docker", "dev"))
-        .WithBindMount(uniquesRepo, "/app")
-        // Dev formats wiring: a dev-env-owned local.toml bind-mounted over the checkout's
-        // config/local.toml — enables [formats] (source = /app/formats = the repo's
-        // committed formats/ dir) with hot-reload polling. Env alone can't set the reload
-        // interval, only the toml can.
-        .WithBindMount(Path.Combine(appHostDir, "uniques", "local.toml"),
-            "/app/uniques-http-api/config/local.toml", isReadOnly: true)
-        // target/ (cargo build cache) in a container-managed volume — it shadows the
-        // host checkout's target/, so the first build is slow then cached. Same idea as
-        // decks/collection's vendor/ volume.
+    // CardApi's public bucket: SeaweedFS, or the /storage/public that CardApi serves itself without S3.
+    var publicBucketUrl = s3Enabled ? $"{S3InternalUrl}/{FormatsBucket}" : CardApiStorageUrl;
+    const string indexObject = "search/full_index.tar.zst";
+
+    var uniquesApi = builder.AddDockerfile("altered-uniques-api", Path.Combine(searchApiRepo, "docker", "dev"))
+        .WithBindMount(searchApiRepo, "/app")
         .WithVolume("altered-uniques-api-target", "/app/target")
-        // Bypass the dev image's entrypoint (docker/dev/docker-entrypoint.sh): all it does
-        // is pre-download the old GCS index to disk, which we no longer use (see the
-        // INDEX__* env below). Overriding the entrypoint drops the image CMD too, so the
-        // `cargo run` is restated here.
-        .WithEntrypoint("cargo")
-        .WithArgs("run", "-p", "uniques-http-api", "--release")
-        // Host port 8005: 8003 is taken by the ownership service (PR #3), 8004 by uniques-ui.
+        .WithVolume("altered-uniques-api-cache", "/var/cache/uniques-http-api")
         .WithHttpEndpoint(port: 8005, targetPort: 8080, name: "http")
-        // PORT is honoured by config.rs (no custom toml needed).
+        .WithHttpHealthCheck("/healthz", endpointName: "http")
+        // Everything is set here: an APP_ENV without a config file ignores the checkout's own config/local.toml.
+        .WithEnvironment("APP_ENV", "aspire")
         .WithEnvironment("PORT", "8080")
-        // Dashboard link: a friendly *.local.gd host (resolves to 127.0.0.1 -> the
-        // Aspire proxy on :8005) hitting a tiny sample query.
-        .WithUrl("http://uniques.altered.local.gd:8005/api/v2/cards?limit=1", "cards (sample)");
+        .WithEnvironment("INDEX__HTTP__CACHE_DIR", "/var/cache/uniques-http-api")
+        .WithEnvironment("INDEX__RELOAD__ENABLED", "true")
+        .WithEnvironment("INDEX__RELOAD__API_KEY", "dev-reload-key")
+        .WithUrl($"{searchPublicUrl}/api/v2/cards?limit=1", "cards (sample)");
 
-    // Index source, in priority order (all from appsettings.Local.json, not committed):
-    //   1. Uniques:IndexPath — a LOCAL index: a `.tar.zst` archive or an index directory
-    //      (e.g. `build/full_index/ALL_SETS` straight out of cli-indexer). Absolute, or
-    //      relative to the uniques-search-api checkout. Bind-mounted read-only at /index
-    //      and loaded from disk (index.source = "disk"). For an archive we mount its
-    //      PARENT dir, so the loader's "nonunique/ next to the archive" fallback still works.
-    //   2. The index the local CardApi built (search/full_index.tar.zst in its public
-    //      directory), when there is one. Loaded from disk: no wait on CardApi at boot.
-    //   3. Uniques:IndexUrl — any public archive URL (index.source = "http").
-    //   4. Default: the SAME archive prod serves (uniques + nonunique/, ~77 MB), fetched
-    //      by the binary itself over plain HTTPS at every start — so the local search runs
-    //      on the current prod data, with no cached copy to go stale.
-    var usingLocalIndex = false;
-    var uniquesIndexPath = builder.Configuration["Uniques:IndexPath"];
-    if (!string.IsNullOrWhiteSpace(uniquesIndexPath))
+    // Index: Uniques:IndexPath, else the one of the local CardApi, else Uniques:IndexUrl (default: production).
+    string? hostIndexPath = null;
+    if (builder.Configuration["Uniques:IndexPath"] is { Length: > 0 } configuredIndexPath)
     {
-        var hostIndexPath = Path.GetFullPath(Path.Combine(uniquesRepo, uniquesIndexPath));
-        if (Directory.Exists(hostIndexPath))
+        hostIndexPath = Path.GetFullPath(Path.Combine(searchApiRepo, configuredIndexPath));
+        if (!Path.Exists(hostIndexPath))
         {
-            uniquesApi.WithBindMount(hostIndexPath, "/index", isReadOnly: true)
-                .WithEnvironment("INDEX__SOURCE", "disk")
-                .WithEnvironment("INDEX__PATH", "/index");
-            Console.WriteLine($"[altered] uniques: using local index directory {hostIndexPath}");
-            usingLocalIndex = true;
-        }
-        else if (File.Exists(hostIndexPath))
-        {
-            uniquesApi.WithBindMount(Path.GetDirectoryName(hostIndexPath)!, "/index", isReadOnly: true)
-                .WithEnvironment("INDEX__SOURCE", "disk")
-                .WithEnvironment("INDEX__PATH", $"/index/{Path.GetFileName(hostIndexPath)}");
-            Console.WriteLine($"[altered] uniques: using local index archive {hostIndexPath}");
-            usingLocalIndex = true;
-        }
-        else
-        {
-            Console.WriteLine($"[altered] uniques: Uniques:IndexPath '{hostIndexPath}' not found; falling back to {uniquesIndexUrl}.");
+            Console.WriteLine($"[altered] uniques: Uniques:IndexPath '{hostIndexPath}' not found; falling back to the next available index source.");
+            hostIndexPath = null;
         }
     }
-    if (!usingLocalIndex && cardApiPublicDir is not null
-        && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")))
+
+    var hasPublishedIndex = s3Enabled
+        || (cardApiApp is not null && File.Exists(Path.Combine(cardApiPublicDir, "search", "full_index.tar.zst")));
+    var reloadIntervalSecs = "15";
+    if (hostIndexPath is not null)
     {
-        uniquesApi.WithBindMount(Path.Combine(cardApiPublicDir, "search"), "/cardapi-search", isReadOnly: true)
+        var isDirectory = Directory.Exists(hostIndexPath);
+        uniquesApi
+            .WithBindMount(isDirectory ? hostIndexPath : Path.GetDirectoryName(hostIndexPath)!, "/index", isReadOnly: true)
             .WithEnvironment("INDEX__SOURCE", "disk")
-            .WithEnvironment("INDEX__PATH", "/cardapi-search/full_index.tar.zst");
-        Console.WriteLine("[altered] uniques: using the index built by the local CardApi");
-        usingLocalIndex = true;
+            .WithEnvironment("INDEX__PATH", isDirectory ? "/index" : $"/index/{Path.GetFileName(hostIndexPath)}");
+        Console.WriteLine($"[altered] uniques: using local index {hostIndexPath}");
     }
-    if (!usingLocalIndex)
+    else
     {
-        uniquesApi.WithEnvironment("INDEX__SOURCE", "http")
-            .WithEnvironment("INDEX__HTTP__URL", uniquesIndexUrl);
+        var indexUrl = $"{publicBucketUrl}/{indexObject}";
+        if (!hasPublishedIndex)
+        {
+            indexUrl = builder.Configuration["Uniques:IndexUrl"] is { Length: > 0 } customIndexUrl
+                ? customIndexUrl
+                : $"{ProdFormatsBucketUrl}/{indexObject}";
+            reloadIntervalSecs = cardApiApp is null ? "300" : "15";
+        }
+
+        uniquesApi
+            .WithEnvironment("INDEX__SOURCE", "http")
+            .WithEnvironment("INDEX__HTTP__URL", indexUrl);
+        Console.WriteLine($"[altered] uniques: using index over HTTP ({indexUrl})");
     }
 
-    // Optional private formats: if Uniques:FormatsDirectory (appsettings.Local.json, not
-    // committed) points at a dir holding manifest.json + format files, bind-mount it
-    // read-only over /app/formats inside the container. The host checkout is untouched,
-    // so confidential format lists (e.g. the real frontier allowlist) never enter a repo.
-    var privateFormatsDir = builder.Configuration["Uniques:FormatsDirectory"];
-    if (!string.IsNullOrWhiteSpace(privateFormatsDir))
+    uniquesApi.WithEnvironment("INDEX__RELOAD__INTERVAL_SECS", reloadIntervalSecs);
+    if (cardApiApp is not null && (hostIndexPath is not null || !hasPublishedIndex))
+    {
+        // SearchApi looks for the overlay next to its index; this index is not in CardApi's bucket.
+        uniquesApi.WithEnvironment("INDEX__OVERLAY__URL", $"{publicBucketUrl}/search/nonunique.tar.zst");
+    }
+
+    // Formats: Uniques:FormatsDirectory, else the ones of the local CardApi, else SearchApi/formats.
+    string? diskFormatsDir = null;
+    if (builder.Configuration["Uniques:FormatsDirectory"] is { Length: > 0 } privateFormatsDir)
     {
         if (File.Exists(Path.Combine(privateFormatsDir, "manifest.json")))
         {
-            uniquesApi.WithBindMount(privateFormatsDir, "/app/formats", isReadOnly: true);
-            Console.WriteLine($"[altered] uniques: using private formats from {privateFormatsDir}");
+            diskFormatsDir = privateFormatsDir;
         }
         else
         {
-            Console.WriteLine($"[altered] uniques: Uniques:FormatsDirectory '{privateFormatsDir}' has no manifest.json; using the repo's formats/.");
+            Console.WriteLine($"[altered] uniques: Uniques:FormatsDirectory '{privateFormatsDir}' has no manifest.json; falling back to the next available formats.");
         }
     }
-    // Otherwise the pools the local CardApi published (its manifest.json + pool files), hot-reloaded like prod's.
-    else if (cardApiPublicDir is not null && File.Exists(Path.Combine(cardApiPublicDir, "manifest.json")))
+
+    if (diskFormatsDir is null && !s3Enabled)
     {
-        uniquesApi.WithBindMount(cardApiPublicDir, "/app/formats", isReadOnly: true);
-        Console.WriteLine("[altered] uniques: using the formats published by the local CardApi");
+        diskFormatsDir = File.Exists(Path.Combine(cardApiPublicDir, "manifest.json"))
+            ? cardApiPublicDir
+            : Path.Combine(searchApiRepo, "formats");
     }
 
-    uniquesApiResource = uniquesApi.Resource;
+    if (diskFormatsDir is not null)
+    {
+        uniquesApi
+            .WithBindMount(diskFormatsDir, "/formats", isReadOnly: true)
+            .WithEnvironment("FORMATS__SOURCE__TYPE", "disk")
+            .WithEnvironment("FORMATS__SOURCE__PATH", "/formats")
+            .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "5");
+        Console.WriteLine($"[altered] uniques: using formats from {diskFormatsDir}");
+    }
+    else
+    {
+        uniquesApi
+            .WithEnvironment("FORMATS__SOURCE__TYPE", "http")
+            .WithEnvironment("FORMATS__SOURCE__MANIFEST_URL", $"{publicBucketUrl}/manifest.json")
+            .WithEnvironment("FORMATS__RELOAD_INTERVAL_SECS", "15");
+        Console.WriteLine($"[altered] uniques: using formats over HTTP ({publicBucketUrl}/manifest.json)");
+    }
 
-    // Wire decks-api to the local uniques API for the "frontier" deck format
-    // (FrontierFormatValidator calls GET /api/v2/cards?ref=...&format=frontier to
-    // check Unique cards against the Frontier allowlist). Server-to-server call
-    // over the Aspire network, so it uses the resource name + container-internal
-    // targetPort (8080), not the published host port (8005) used by browsers/UI.
-    // Edge only (no WaitFor): decks-api only calls this on deck validation, not at boot.
-    decksApp?.WithEnvironment("UNIQUES_SEARCH_API_URL", "http://altered-uniques-api:8080");
+    WithLocalTlsTrust(uniquesApi, addS3Host: true, addAuthHost: false);
+
+    WaitForFormatsSeed(
+        uniquesApi,
+        waitForLocalCardApi: hostIndexPath is null && hasPublishedIndex,
+        referenceCardApi: false);
+
+    uniquesApiResource = uniquesApi.Resource;
+    decksApp?.WithEnvironment("UNIQUES_SEARCH_API_URL", searchUrl);
+    cardApiApp?.WithReferenceRelationship(uniquesApiResource);
+    deckApiApp?.WithReferenceRelationship(uniquesApiResource);
 }
 
 // ===========================================================================
-// uniques-ui — uniques-search-api/demo-ui (local). A Vite 6 + React 19 SPA demo for
-// the uniques API, run via the Vite dev server (HMR). Browser-only: it calls the API
-// directly (the API sets CorsLayer::permissive), so VITE_API_BASE_URL points at the
-// browser-reachable API URL — no proxy, no CORS work. The repo ships the dev image at
-// demo-ui/docker/dev/ (npm ci is baked at build time). demo-ui/ is bind-mounted for
-// HMR; the node_modules volume is seeded from the image (the bind-mount would otherwise
-// shadow the baked node_modules) — no runtime install.
-//
-// We publish Vite's port directly with -p (like Keycloak), NOT through the Aspire
-// proxy, and run Vite on the same port we publish (8004) so the HMR websocket — which
-// the browser opens to the page's own host:port — lines up. Open it at
-// http://localhost:8004 (Vite's host allowlist permits localhost; the *.local.gd host
-// would need server.allowedHosts). No WaitFor: the SPA needs no backend to start
-// serving, and not blocking on the API's long first build keeps the UI available fast.
+// uniques-ui — SearchApi/demo-ui (local). Vite 6 + React 19 HMR dev server.
+// Published directly on 0.0.0.0:8004 so HMR WebSockets line up; Traefik also
+// exposes https://uniques-ui.altered.local.gd (rewriting Host: localhost).
 // ===========================================================================
 if (Enabled("uniques-ui"))
 {
-    var uniquesUiRepo = Repo("uniques-search-api");
-
-    // node_modules is baked into the image; this volume only un-shadows it under the
-    // source bind-mount, seeded from the image. Key the volume name to a hash of
-    // package-lock.json so a dependency change automatically gets a FRESH (re-seeded)
-    // volume — no manual wipe. Stale volumes from older hashes are pruned (best-effort).
-    var nmLock = Path.Combine(uniquesUiRepo, "demo-ui", "package-lock.json");
-    var nmTag = File.Exists(nmLock)
-        ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(nmLock)))[..8].ToLowerInvariant()
-        : "default";
-    var nmVolume = $"altered-uniques-ui-node-modules-{nmTag}";
-    PruneStaleVolumes("altered-uniques-ui-node-modules-", keep: nmVolume);
+    var uniquesUiRepo = SearchApiRepo();
+    var nmVolume = LockfileVolume("altered-uniques-ui-node-modules-", Path.Combine(uniquesUiRepo, "demo-ui", "package-lock.json"));
 
     var uniquesUi = builder.AddDockerfile("altered-uniques-ui", Path.Combine(uniquesUiRepo, "demo-ui"), "docker/dev/Dockerfile")
         .WithBindMount(Path.Combine(uniquesUiRepo, "demo-ui"), "/app")
         .WithVolume(nmVolume, "/app/node_modules")
-        // Publish Vite on 0.0.0.0:8004 directly (bypass the Aspire proxy) so the HMR
-        // websocket works; internal port == published port so the HMR client lines up.
         .WithContainerRuntimeArgs("-p", "0.0.0.0:8004:8004")
-        // Must be reachable FROM THE BROWSER (not the Aspire alias). Vite reads VITE_-
-        // prefixed vars from the environment (see demo-ui/README).
-        .WithEnvironment("VITE_API_BASE_URL", "http://localhost:8005")
+        .WithEnvironment("VITE_API_BASE_URL", searchPublicUrl)
         .WithUrl("http://localhost:8004/", "demo-ui");
 
-    // Express the runtime (browser-side) dependency on the API as a graph edge ONLY —
-    // no startup gating (same mechanism DbGate uses for the DBs). Null if uniques is off.
     if (uniquesApiResource is not null) uniquesUi.WithReferenceRelationship(uniquesApiResource);
 }
 
 // ===========================================================================
-// bga — altered-bga-api (local). The gateway Board Game Arena calls (/api/bga/*,
-// /games/register, /api/games…). Own Postgres; schema applied by the repo's EF
-// `migrations` image (a one-shot container) before the app starts.
-// Interactions:
-//   - DeckApi: the BGA deck endpoints are served from it (format inclusion: standard ⊃
-//     frontier ⊃ nuc, …), reading any deck by id with DeckApi's dev Bga key.
-//   - Upstream: everything the gateway does not handle is forwarded to DeckApi (or the
-//     local PHP decks-api / prod when DeckApi is off), like in prod.
-//   - uniques-search-api: card details for BGA (names, typeline, unique effect ids): the
-//     local one when it runs, else Bga:UniquesSearchUrl (default: prod, public).
-//   - AlteredOwnership: alt-art / token art (deck choices pinned, ownership checked).
-//   - altered-draft (host): SEALED decklists.
-// Test it with a player's token, e.g.
-//   curl -H "Authorization: Bearer <alice token>" "http://localhost:8007/api/bga/decks?eventFormat=STANDARD"
+// bga — altered-bga-api (local). Board Game Arena gateway.
 // ===========================================================================
 if (Enabled("bga"))
 {
     var bgaRepo = Repo("altered-bga-api");
 
-    var bgaPgPassword = builder.AddParameter("altered-bga-db-password", "altereddev", secret: true)
-        .WithInitialState(Hidden("Parameter"));
-    var bgaPg = builder.AddPostgres("altered-bga-pg", password: bgaPgPassword)
-        .WithImageTag(PostgresImageTag)
-        .WithDataVolume("altered-bga-pg-data");
-    var bgaDb = bgaPg.AddDatabase("altered-bga-db", "bgadb")
-        .WithInitialState(Hidden("Database"));
+    var (bgaPg, bgaDb) = AddServicePostgres("bga", "altered-bga-db", "bgadb");
     const string bgaConnection = "Host=altered-bga-pg;Port=5432;Database=bgadb;Username=postgres;Password=altereddev";
 
     var bgaMigrations = builder.AddDockerfile("altered-bga-migrations", bgaRepo, "build/Dockerfile", stage: "migrations")
@@ -959,141 +885,591 @@ if (Enabled("bga"))
         .WaitFor(bgaDb);
 
     var bga = builder.AddDockerfile("altered-bga-api", bgaRepo, "build/Dockerfile", stage: "app")
-        // Host port 8007: 8001-8006 are decks, collection, ownership, uniques-ui, uniques, deckapi.
         .WithHttpEndpoint(port: 8007, targetPort: 8080, name: "http")
-        .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
+        .WithContainerRuntimeArgs("--add-host", "host.docker.internal:host-gateway")
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", tlsEnabled ? "Production" : "Development")
         .WithEnvironment("ConnectionStrings__bgadb", bgaConnection)
-        .WithEnvironment("Upstream__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080"
+        .WithEnvironment("Upstream__BaseUrl", Enabled("deckapi") ? DeckApiInternalUrl
             : Enabled("decks") ? "http://altered-decks-api:80" : "https://decks.alteredcore.org")
-        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? "http://altered-deckapi:8080" : "")
-        // DeckApi's ApiKeys:Bga (see the deckapi resource).
+        .WithEnvironment("DeckApi__BaseUrl", Enabled("deckapi") ? DeckApiInternalUrl : "")
         .WithEnvironment("DeckApi__ApiKey", "dev-bga-key")
-        .WithEnvironment("UniquesSearch__BaseUrl", Enabled("uniques") ? "http://altered-uniques-api:8080"
-            : builder.Configuration["Bga:UniquesSearchUrl"] ?? "https://search.altered.re")
+        .WithEnvironment("UniquesSearch__BaseUrl",
+            !Enabled("uniques") && builder.Configuration["Bga:UniquesSearchUrl"] is { Length: > 0 } bgaSearchUrl
+                ? bgaSearchUrl
+                : searchUrl)
         .WithEnvironment("Ownership__BaseUrl", Enabled("ownership") ? "http://altered-ownership:8080" : "")
         .WithEnvironment("AlteredDraft__BaseUrl", alteredDraftUrl)
+        .WithEnvironment("KeycloakAdmin__BaseUrl", AuthUrl)
+        .WithEnvironment("KeycloakAdmin__Realm", "players")
+        .WithEnvironment("KeycloakAdmin__ClientId", "players-readonly-svc")
+        .WithEnvironment("KeycloakAdmin__ClientSecret", "dev-players-readonly-svc-secret")
+        .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
         .WithEnvironment("ApiKeys__EndGame", "dev-endgame-key")
         .WithEnvironment("ApiKeys__Ownership", "dev-ownership-key")
         .WithEnvironment("ApiKeys__GameSync", "dev-gamesync-key")
         .WaitFor(bgaDb)
         .WaitForCompletion(bgaMigrations)
         .WithHttpHealthCheck("/healthz")
-        .WithUrl("http://localhost:8007/healthz", "health");
+        .WithUrl(tlsEnabled ? "https://bga-api.altered.local.gd/healthz" : "http://localhost:8007/healthz", "health");
 
-    // Runtime edges only: bga-api calls them per request.
+    WithLocalTlsTrust(bga);
+
+    WaitForFormatsSeed(bga);
+    if (authApp is not null) bga.WithReferenceRelationship(authApp.Resource);
     if (deckApiResource is not null) bga.WithReferenceRelationship(deckApiResource);
     if (decksApp is not null) bga.WithReferenceRelationship(decksApp.Resource);
     if (ownershipResource is not null) bga.WithReferenceRelationship(ownershipResource);
     if (uniquesApiResource is not null) bga.WithReferenceRelationship(uniquesApiResource);
     bgaPg.WithParentRelationship(bga.Resource);
     bgaMigrations.WithParentRelationship(bga.Resource);
+    bgaResource = bga.Resource;
 }
 
 // ===========================================================================
-// dbgate — one web DB client for ALL project databases (replaces the per-service
-// phpMyAdmin). It reaches each DB container over the Aspire network by its
-// resource-name alias (internal ports), so no host ports need publishing on the
-// DBs themselves. Connections are pre-seeded read-only via env vars; only the
-// enabled services' DBs are added. Dev credentials match each DB resource.
+// gameapi — GameApi (local). Consolidates BGA games + serves tournament stats
+// and Altered Arena game archives (stored in SeaweedFS `altered-gameapi-archives`).
 // ===========================================================================
-if (Enabled("decks") || Enabled("deckapi") || Enabled("cardapi") || Enabled("collection") || Enabled("ownership") || Enabled("website") || Enabled("bga"))
+if (Enabled("gameapi"))
+{
+    var gameApiRepo = Repo("GameApi");
+
+    var (gameApiPg, gameApiDb) = AddServicePostgres("gameapi", "altered-gameapi-db", "gameapi", userName: "gameapi");
+    const string gameApiConnection = "Host=altered-gameapi-pg;Port=5432;Database=gameapi;Username=gameapi;Password=altereddev";
+
+    var gameApiMigrations = builder.AddDockerfile("altered-gameapi-migrations", gameApiRepo, "build/Dockerfile", stage: "migrations")
+        .WithArgs("--connection", gameApiConnection)
+        .WaitFor(gameApiDb);
+
+    if (!Enabled("bga"))
+    {
+        Console.WriteLine("[altered] WARNING: gameapi is enabled while bga is disabled; setting AlteredBgaApi__BaseUrl=http://localhost:8007 (GameApi/Program.cs:25 requires a non-empty value).");
+    }
+
+    var gameApi = builder.AddDockerfile("altered-gameapi", gameApiRepo, "build/Dockerfile", stage: "app")
+        .WithHttpEndpoint(port: 8009, targetPort: 8080, name: "http")
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", tlsEnabled ? "Production" : "Development")
+        .WithEnvironment("ConnectionStrings__gameapidb", gameApiConnection)
+        .WithEnvironment("AlteredBgaApi__BaseUrl", Enabled("bga") ? "http://altered-bga-api:8080" : "http://localhost:8007")
+        .WithEnvironment("AlteredBgaApi__ApiKey", "dev-gamesync-key")
+        .WithEnvironment("Keycloak__Authority", $"{AuthUrl}/realms/players")
+        .WithEnvironment("ApiKeys__Adjustment", "dev-adjustment-key")
+        .WithEnvironment("ApiKeys__DeckApi", "dev-gameapi-deckapi-key")
+        .WithEnvironment("ApiKeys__GameServer", "dev-gameserver-key")
+        .WithEnvironment("ApiKeys__Lobby", "dev-lobby-key")
+        .WithEnvironment("Deckfmt__ManifestUrl", deckfmtManifestUrl)
+        .WaitFor(gameApiDb)
+        .WaitForCompletion(gameApiMigrations)
+        .WithHttpHealthCheck("/healthz")
+        .WithUrl(tlsEnabled ? "https://gameapi.altered.local.gd/healthz" : "http://localhost:8009/healthz", "health");
+
+    if (s3Enabled)
+    {
+        gameApi
+            .WithEnvironment("Archives__Storage", "s3")
+            .WithEnvironment("Archives__S3__ServiceUrl", S3InternalUrl)
+            .WithEnvironment("Archives__S3__Region", S3Region)
+            .WithEnvironment("Archives__S3__Bucket", ArchivesBucket)
+            .WithEnvironment("Archives__S3__AccessKey", S3AccessKey)
+            .WithEnvironment("Archives__S3__SecretKey", S3SecretKey);
+    }
+
+    WaitForFormatsSeed(gameApi);
+
+    WithLocalTlsTrust(gameApi);
+
+    if (authApp is not null) gameApi.WaitFor(authApp);
+    if (bgaResource is not null) gameApi.WithReferenceRelationship(bgaResource);
+
+    gameApiPg.WithParentRelationship(gameApi.Resource);
+    gameApiMigrations.WithParentRelationship(gameApi.Resource);
+    gameApiResource = gameApi.Resource;
+}
+
+// ===========================================================================
+// website — alteredcore-website (Rust/Axum + Angular 22), backed by MySQL 8.0 (matching prod
+// AlteredOps). Calls SearchApi over HTTP (UNIQUES_API_URL) for the Unique cards.
+//
+// Dev Dockerfile contract (alteredcore-website/docker/dev/Dockerfile):
+//   - Build context: `alteredcore-website/docker/dev`
+//   - Bind mount at runtime: /workspace/alteredcore-website (read-write checkout)
+//   - Persistent volumes:
+//       altered-website-cargo-target                      -> /workspace/alteredcore-website/backend/server/target
+//       altered-website-frontend-node-modules-<tag>       -> /workspace/alteredcore-website/frontend/node_modules
+//       altered-website-card-renderer-node-modules-<tag>  -> /workspace/alteredcore-website/shared/card-renderer/node_modules
+//   - Listens on PORT=8080 (`GET /healthz/live`, `GET /healthz/ready`, `/`, `/api/v1/*`, `/api/*`).
+// ===========================================================================
+if (Enabled("website"))
+{
+    var websiteRepo = Repo("alteredcore-website");
+
+    var websiteDbPassword = builder.AddParameter("altered-website-db-password", "root", secret: true)
+        .WithInitialState(Hidden("Parameter"));
+    var websiteDb = builder.AddMySql("altered-website-db", websiteDbPassword)
+        .WithImage("mysql", "8.0")
+        .WithEnvironment("MYSQL_DATABASE", "alteredcore")
+        .WithEnvironment("MYSQL_USER", "alteredcore")
+        .WithEnvironment("MYSQL_PASSWORD", "alteredcore")
+        .WithEnvironment("DB_PREFIX", "dev_")
+        .WithBindMount(Path.Combine(websiteRepo, "sql"), "/tmp/sql", isReadOnly: true)
+        .WithBindMount(
+            Path.Combine(websiteRepo, "docker", "init-db.sh"),
+            "/docker-entrypoint-initdb.d/01-schema.sh",
+            isReadOnly: true)
+        .WithDataVolume("altered-website-mysql-data");
+
+    var frontendNmVolume = LockfileVolume("altered-website-frontend-node-modules-", Path.Combine(websiteRepo, "frontend", "package-lock.json"));
+    var cardRendererNmVolume = LockfileVolume("altered-website-card-renderer-node-modules-", Path.Combine(websiteRepo, "shared", "card-renderer", "package-lock.json"));
+
+    var websiteEncryptionKey = builder.Configuration["Website:EncryptionKey"]
+        ?? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("altered-local-dev-encryption-key"))).ToLowerInvariant();
+    var website = builder.AddDockerfile("altered-website", Path.Combine(websiteRepo, "docker", "dev"))
+        .WithBindMount(websiteRepo, "/workspace/alteredcore-website")
+        .WithVolume("altered-website-cargo-target", "/workspace/alteredcore-website/backend/server/target")
+        .WithVolume(frontendNmVolume, "/workspace/alteredcore-website/frontend/node_modules")
+        .WithVolume(cardRendererNmVolume, "/workspace/alteredcore-website/shared/card-renderer/node_modules")
+        .WithHttpEndpoint(port: 18181, targetPort: 8080, name: "http")
+        .WithHttpHealthCheck("/healthz/ready", endpointName: "http")
+        .WithEnvironment("BIND_ADDR", "0.0.0.0")
+        .WithEnvironment("PORT", "8080")
+        .WithEnvironment("AC_SITE_ROOT", "/workspace/alteredcore-website")
+        .WithEnvironment("AC_STATIC_DIR", "/workspace/alteredcore-website")
+        .WithEnvironment("UPLOADS_DIR", "/workspace/alteredcore-website/uploads")
+        .WithEnvironment("SQL_DIR", "/workspace/alteredcore-website/sql")
+        .WithEnvironment("DATA_DIR", "/workspace/alteredcore-website/data")
+        .WithEnvironment("AC_FEATURES_MANIFEST", "/workspace/alteredcore-website/includes/features-manifest.json")
+        // Keycloak OIDC & token encryption (dev-only secrets matching AlteredAuth/dev/realm-export.json)
+        .WithEnvironment("KC_URL", AuthUrl)
+        .WithEnvironment("KC_REALM", "players")
+        .WithEnvironment("KC_CLIENT_ID", "main-site")
+        .WithEnvironment("KC_CLIENT_SECRET", "dev-main-site-secret")
+        .WithEnvironment("KC_SCOPES", "openid profile email read-decks write-deck read-collection bga-game-history")
+        .WithEnvironment("ENCRYPTION_KEY", websiteEncryptionKey)
+        .WithEnvironment("STORE_KC_USER_DATA", "true")
+        .WithEnvironment("LOCAL_ALLOW_REGISTER", "true")
+        .WithEnvironment("COLLECTION_MODE", "true")
+        .WithEnvironment("SHOW_NEWSLETTER", "false")
+        // Site & proxy metadata
+        .WithEnvironment("BASE_URL", "")
+        .WithEnvironment("SITE_NAME", "AlteredCore")
+        .WithEnvironment("SITE_URL", websitePublicUrl)
+        .WithEnvironment("FORCE_HTTPS", tlsEnabled ? "true" : "false")
+        .WithEnvironment("TRUSTED_PROXIES", "127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
+        // Internal & public upstream service URLs (strict internal-alias vs browser-public split)
+        .WithEnvironment("CARDS_API_URL", CardsProdUrl)
+        .WithEnvironment("CDN_URL", "https://cdn.alteredcore.org")
+        .WithEnvironment("UNIQUES_API_URL", searchUrl)
+        .WithEnvironment("UNIQUES_API_PUBLIC_URL", searchPublicUrl)
+        .WithEnvironment("DECKS_API_URL", DeckApiInternalUrl)
+        .WithEnvironment("DECKS_API_MAINTENANCE_KEY", "dev-maintenance-key")
+        .WithEnvironment("COMMUNITY_CDN_URL", "http://altered-cardapi:8080/storage/cdn")
+        .WithEnvironment("COMMUNITY_CDN_PUBLIC_URL", CardApiCdnPublicUrl)
+        .WithEnvironment("OWNERSHIP_API_URL", "http://altered-ownership:8080")
+        .WithEnvironment("OWNERSHIP_WEB_URL", tlsEnabled ? "https://ownership.altered.local.gd" : "http://ownership.altered.local.gd:8003")
+        .WithEnvironment("COLLECTION_API_URL", "http://altered-collection-api:80")
+        .WithEnvironment("CARDAPI_URL", "http://altered-cardapi:8080")
+        .WithEnvironment("CARDAPI_PUBLIC_URL", tlsEnabled ? "https://cardapi.altered.local.gd" : "http://localhost:8008")
+        .WithEnvironment("CARDAPI_ADMIN_KEY", "dev-admin-key")
+        .WithEnvironment("FORMATS_MANIFEST_URL", formatsManifestUrl)
+        .WithEnvironment("TOURNAMENTS_API_URL", Enabled("gameapi") ? "http://altered-gameapi:8080" : "")
+        .WithEnvironment("TOURNAMENTS_API_KEY", "dev-adjustment-key")
+        .WithEnvironment("GITHUB_REPO", "Altered-Community/community-feedback")
+        .WithUrlForEndpoint("http", url =>
+        {
+            url.DisplayText = "website";
+            url.Url = "/";
+        });
+
+    website
+        .WithEnvironment("DB_HOST", "altered-website-db")
+        .WithEnvironment("DB_PORT", "3306")
+        .WithEnvironment("DB_NAME", "alteredcore")
+        .WithEnvironment("DB_USER", "alteredcore")
+        .WithEnvironment("DB_PASS", "alteredcore")
+        .WithEnvironment("DB_PREFIX", "dev_")
+        .WithEnvironment("AC_INIT_ADMIN_PASSWORD", "admin")
+        .WithEnvironment("AC_STACK_SEED", "1")
+        .WithEnvironment("AC_STACK_MIRROR", "1")
+        .WaitFor(websiteDb);
+
+    if (tlsEnabled)
+    {
+        website
+            .WithUrl(websitePublicUrl, "website (https)");
+    }
+
+    if (Enabled("newsletter"))
+    {
+        website
+            .WithEnvironment("SHOW_NEWSLETTER", "true")
+            .WithEnvironment("LISTMONK_URL", "http://altered-newsletter:9000")
+            .WithEnvironment("LISTMONK_API_USER", "kc-sync")
+            .WithEnvironment("LISTMONK_API_TOKEN", builder.Configuration["Newsletter:ListmonkApiToken"] ?? "");
+    }
+
+    WithLocalTlsTrust(website, addS3Host: true);
+
+    if (gameApiResource is not null) website.WithReferenceRelationship(gameApiResource);
+    if (cardApiResource is not null) website.WithReferenceRelationship(cardApiResource);
+    if (uniquesApiResource is not null) website.WithReferenceRelationship(uniquesApiResource);
+
+    websiteDb.WithParentRelationship(website.Resource);
+
+    const string websiteAdminSeedSql =
+        "INSERT INTO dev_users (kc_sub, is_admin, group_id) " +
+        "VALUES ('11111111-1111-1111-1111-111111111111', 1, 1) " +
+        "ON DUPLICATE KEY UPDATE is_admin = 1, group_id = 1;";
+
+    websiteDb.OnResourceReady(async (_, _, ct) =>
+    {
+        var connectionString = await websiteDb.Resource.ConnectionStringExpression.GetValueAsync(ct)
+            + ";Database=alteredcore";
+        await SeedAdminWithRetryAsync("website", async token =>
+        {
+            await using var conn = new MySqlConnection(connectionString);
+            await conn.OpenAsync(token);
+            await using var cmd = new MySqlCommand(websiteAdminSeedSql, conn);
+            await cmd.ExecuteNonQueryAsync(token);
+        }, ct);
+    });
+}
+
+// ===========================================================================
+// draft — altered-draft (optional). Postgres with wal2json + logical WAL,
+// one-shot migrations, Node/Express app, and self-hosted supabase/realtime.
+// ===========================================================================
+if (Enabled("draft"))
+{
+    var draftRepo = Repo("altered-draft");
+    const string draftDbUrl = "postgres://altered_draft:altereddev@altered-draft-pg:5432/altered_draft";
+    const string draftRealtimeJwtSecret = "dev-realtime-jwt-secret-at-least-32-chars!!";
+    var draftPublicUrl = tlsEnabled ? "https://draft.altered.local.gd" : "http://localhost:8010";
+
+    var draftPg = builder.AddDockerfile("altered-draft-pg", Path.Combine(appHostDir, "draft-pg"))
+        .WithArgs("postgres", "-c", "wal_level=logical")
+        .WithEnvironment("POSTGRES_DB", "altered_draft")
+        .WithEnvironment("POSTGRES_USER", "altered_draft")
+        .WithEnvironment("POSTGRES_PASSWORD", "altereddev")
+        .WithVolume("altered-draft-pg-data", "/var/lib/postgresql/data");
+
+    var draftMigrations = builder.AddDockerfile("altered-draft-migrations", draftRepo, "build/Dockerfile", stage: "migrations")
+        .WithEntrypoint("sh")
+        .WithArgs("-c", "set -e; for i in $(seq 1 30); do pg_isready -d \"$DATABASE_URL\" >/dev/null 2>&1 && break; sleep 1; done; for f in *.sql; do psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f \"$f\"; done")
+        .WithEnvironment("DATABASE_URL", draftDbUrl)
+        .WaitFor(draftPg);
+
+    var draft = builder.AddDockerfile("altered-draft", draftRepo, "build/Dockerfile", stage: "app")
+        .WithHttpEndpoint(port: 8010, targetPort: 8080, name: "http")
+        .WithEnvironment("DATABASE_URL", draftDbUrl)
+        .WithEnvironment("DATABASE_SSL", "false")
+        .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? DeckApiInternalUrl : "")
+        .WithEnvironment("KEYCLOAK_ISSUER", $"{AuthUrl}/realms/players")
+        .WithEnvironment("KEYCLOAK_CLIENT_ID", "altered-draft")
+        .WithEnvironment("KEYCLOAK_CLIENT_SECRET", "dev-altered-draft-secret")
+        .WithEnvironment("SEALED_ATTESTATION_SECRET", "dev-sealed-attestation-secret")
+        .WithEnvironment("REALTIME_URL", draftPublicUrl)
+        .WithEnvironment("REALTIME_API_JWT_SECRET", draftRealtimeJwtSecret)
+        .WaitFor(draftPg)
+        .WaitForCompletion(draftMigrations)
+        .WithUrl(draftPublicUrl, "draft");
+
+    var draftRealtime = builder.AddContainer("altered-draft-realtime", "supabase/realtime", "v2.102.3")
+        .WithEndpoint(targetPort: 4000, name: "http")
+        .WithEnvironment("PORT", "4000")
+        .WithEnvironment("DB_HOST", "altered-draft-pg")
+        .WithEnvironment("DB_PORT", "5432")
+        .WithEnvironment("DB_USER", "altered_draft")
+        .WithEnvironment("DB_PASSWORD", "altereddev")
+        .WithEnvironment("DB_NAME", "altered_draft")
+        .WithEnvironment("DB_AFTER_CONNECT_QUERY", "SET search_path TO _realtime")
+        // AES-128 key — must be exactly 16 bytes.
+        .WithEnvironment("DB_ENC_KEY", "1234567890123456")
+        .WithEnvironment("SECRET_KEY_BASE", "dev-realtime-secret-key-base-at-least-64-chars-long-0123456789ab")
+        .WithEnvironment("API_JWT_SECRET", draftRealtimeJwtSecret)
+        .WithEnvironment("METRICS_JWT_SECRET", draftRealtimeJwtSecret)
+        .WithEnvironment("ERL_AFLAGS", "-proto_dist inet_tcp")
+        .WithEnvironment("DNS_NODES", "''")
+        .WithEnvironment("RLIMIT_NOFILE", "10000")
+        .WithEnvironment("APP_NAME", "realtime")
+        .WithEnvironment("SEED_SELF_HOST", "true")
+        .WithEnvironment("SELF_HOST_TENANT_NAME", "altered-draft")
+        .WithEnvironment("RUN_JANITOR", "true")
+        .WaitFor(draftPg)
+        .WaitForCompletion(draftMigrations);
+
+    WithLocalTlsTrust(draft);
+
+    if (authApp is not null) draft.WaitFor(authApp);
+    if (deckApiResource is not null) draft.WithReferenceRelationship(deckApiResource);
+    draftPg.WithParentRelationship(draft.Resource);
+    draftMigrations.WithParentRelationship(draft.Resource);
+    draftRealtime.WithParentRelationship(draft.Resource);
+}
+
+// ===========================================================================
+// access — AlteredAccess (optional). Chiseled read-only container with
+// dropped capabilities + Postgres audit log (created automatically on startup).
+// ===========================================================================
+if (Enabled("access"))
+{
+    var accessRepo = Repo("AlteredAccess");
+    var accessPublicUrl = tlsEnabled ? "https://access.altered.local.gd" : "http://localhost:8011";
+
+    var (accessPg, accessDb) = AddServicePostgres("access", "altered-access-db", "access", userName: "access");
+    const string accessConnection = "Host=altered-access-pg;Port=5432;Database=access;Username=access;Password=altereddev";
+
+    var access = builder.AddDockerfile("altered-access", accessRepo, "Dockerfile")
+        .WithHttpEndpoint(port: 8011, targetPort: 8080, name: "http")
+        .WithContainerRuntimeArgs("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true")
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", tlsEnabled ? "Production" : "Development")
+        .WithEnvironment("App__PublicOrigin", accessPublicUrl)
+        .WithEnvironment("Keycloak__Origin", AuthUrl)
+        .WithEnvironment("Keycloak__ClientSecret", "dev-altered-access-web-secret")
+        .WithEnvironment("Keycloak__AdminClientSecret", "dev-altered-access-svc-secret")
+        .WithEnvironment("ConnectionStrings__audit", accessConnection)
+        .WaitFor(accessDb)
+        .WithHttpHealthCheck("/healthz")
+        .WithUrl(accessPublicUrl, "access");
+
+    WithLocalTlsTrust(access);
+    if (authApp is not null) access.WaitFor(authApp);
+    accessPg.WithParentRelationship(access.Resource);
+}
+
+// ===========================================================================
+// tumult — TumultEngine (optional). Mirrors AlteredOps services/tumult:
+// client (Caddy gateway), lobby (MatchMaking), engine (nextgen-rust), Postgres.
+// ===========================================================================
+if (Enabled("tumult"))
+{
+    var tumultRepo = Repo("TumultEngine");
+    var tumultPublicUrl = tlsEnabled ? "https://tumult.altered.local.gd" : "http://localhost:8012";
+    const string tumultReplayListKey = "dev-tumult-replay-list-key";
+    const string tumultLobbyKey = "dev-tumult-lobby-key";
+
+    var (tumultPg, tumultDb) = AddServicePostgres("tumult", "altered-tumult-db", "tumult", userName: "tumult");
+
+    var tumultEngine = builder.AddDockerfile(
+            "altered-tumult-engine", Path.Combine(tumultRepo, "GameEngine"), "nextgen-rust/Dockerfile")
+        .WithContainerRuntimeArgs("--stop-signal", "SIGINT")
+        .WithArgs(
+            "/app/altered-server",
+            "--config", "/app/config/production.toml",
+            "--host", "0.0.0.0",
+            "--journals", "/data/journals",
+            "--archives", "/data/archives",
+            "--game-api-url", Enabled("gameapi") ? "http://altered-gameapi:8080" : "")
+        .WithVolume("altered-tumult-engine-data", "/data")
+        .WithEnvironment("ALTERED_REPLAY_LIST_KEY", tumultReplayListKey)
+        .WithEnvironment("ALTERED_LOBBY_KEY", tumultLobbyKey)
+        .WithEnvironment("ALTERED_LOBBY_WEBHOOK", "http://altered-tumult-lobby:5300/api/internal/engine-events")
+        .WithEnvironment("ALTERED_GAME_API_KEY", "dev-gameserver-key");
+
+    var tumultLobby = builder.AddDockerfile(
+            "altered-tumult-lobby", Path.Combine(tumultRepo, "MatchMaking"), "Dockerfile")
+        .WithEndpoint(targetPort: 5300, name: "http")
+        .WithEnvironment("ASPNETCORE_URLS", "http://0.0.0.0:5300")
+        .WithEnvironment("ENGINES", "[{\"id\":\"nextgen-rust\",\"label\":\"Moteur Rust\",\"url\":\"http://altered-tumult-engine:8789\",\"publicUrl\":\"/engine-rs\",\"undo\":false,\"bots\":\"server\",\"uniques\":true}]")
+        .WithEnvironment("BETA_ROLE", builder.Configuration["Tumult:BetaRole"] ?? "tumult-beta")
+        .WithEnvironment("AUTH_ISSUER", $"{AuthUrl}/realms/players")
+        .WithEnvironment("AUTH_CLIENT", "altered-reunion-client")
+        .WithEnvironment("LOBBY_POSTGRES", "Host=altered-tumult-pg;Port=5432;Database=tumult;Username=tumult;Password=\"altereddev\";GSS Encryption Mode=Disable")
+        .WithEnvironment("REPLAY_LIST_KEY", tumultReplayListKey)
+        .WithEnvironment("ENGINE_LOBBY_KEY", tumultLobbyKey)
+        .WithEnvironment("GAME_API_URL", Enabled("gameapi") ? "http://altered-gameapi:8080" : "")
+        .WithEnvironment("GAME_API_KEY", "dev-lobby-key")
+        // The players' decks, read as the engines read them; the Uniques' contents
+        .WithEnvironment("DECKS_API_URL", Enabled("deckapi") ? DeckApiInternalUrl : DeckApiProdUrl)
+        .WithEnvironment("DECKS_API_KEY", Enabled("deckapi") ? DeckApiLobbyKey : "")
+        .WithEnvironment("UNIQUES_API_URL", searchUrl)
+        .WithEnvironment("APP_URL", tumultPublicUrl)
+        .WithEnvironment("Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command", "Warning")
+        .WaitFor(tumultDb);
+
+    var tumultClient = builder.AddDockerfile(
+            "altered-tumult-client", tumultRepo, "AlteredClient/Dockerfile")
+        .WithHttpEndpoint(port: 8012, targetPort: 8080, name: "http")
+        .WithEnvironment("MATCHMAKING", "altered-tumult-lobby:5300")
+        .WithEnvironment("ENGINE_RS", "altered-tumult-engine:8789")
+        .WithEnvironment("KC_CLIENT_ID", "altered-reunion-client")
+        .WithEnvironment("KC_CLIENT_SECRET", "dev-tumult-client-secret")
+        .WithEnvironment("KC_UPSTREAM", AuthUrl)
+        .WithEnvironment("KC_HOST", AuthHostHeader)
+        .WaitFor(tumultLobby)
+        .WithUrl(tumultPublicUrl, "tumult");
+
+    if (Enabled("deckapi"))
+    {
+        tumultClient
+            .WithEnvironment("DECKS_API_UPSTREAM", DeckApiInternalUrl)
+            .WithEnvironment("DECKS_API_HOST", DeckApiInternalHost);
+    }
+
+    WithLocalTlsTrust(tumultEngine, addAuthHost: false);
+    WithLocalTlsTrust(tumultLobby);
+    WithLocalTlsTrust(tumultClient);
+
+    if (authApp is not null)
+    {
+        tumultLobby.WaitFor(authApp);
+        tumultClient.WithReferenceRelationship(authApp.Resource);
+    }
+    if (gameApiResource is not null)
+    {
+        tumultEngine.WithReferenceRelationship(gameApiResource);
+        tumultLobby.WithReferenceRelationship(gameApiResource);
+    }
+    if (deckApiResource is not null)
+    {
+        tumultLobby.WithReferenceRelationship(deckApiResource);
+        tumultClient.WithReferenceRelationship(deckApiResource);
+    }
+    if (uniquesApiResource is not null)
+    {
+        tumultLobby.WithReferenceRelationship(uniquesApiResource);
+    }
+
+    tumultPg.WithParentRelationship(tumultLobby.Resource);
+    tumultEngine.WithParentRelationship(tumultClient.Resource);
+    tumultLobby.WithParentRelationship(tumultClient.Resource);
+}
+
+// ===========================================================================
+// newsletter — Listmonk v6.2.0 (optional). Mirrors AlteredOps services/newsletter:
+// Postgres 17-alpine, Listmonk (using AlteredOps i18n/static overlays), db-setup,
+// and optional kc-sync (requires Newsletter:ListmonkApiToken from the UI).
+// Configure Listmonk SMTP in its admin UI as altered-mailpit:1025 (no auth/TLS).
+// ===========================================================================
+if (Enabled("newsletter"))
+{
+    var alteredOpsRepo = Repo("AlteredOps");
+    var newsletterOpsDir = Path.Combine(alteredOpsRepo, "sync-with-servers", "services", "newsletter");
+    var newsletterPublicUrl = tlsEnabled ? "https://newsletter.altered.local.gd" : "http://localhost:8013";
+
+    var (newsletterPg, newsletterDb) = AddServicePostgres("newsletter", "altered-newsletter-db", "listmonk", userName: "listmonk", imageTag: "17-alpine");
+
+    var newsletter = builder.AddContainer("altered-newsletter", "listmonk/listmonk", "v6.2.0")
+        .WithEntrypoint("sh")
+        .WithArgs("-c", "./listmonk --install --idempotent --yes --config '' && ./listmonk --upgrade --yes --config '' && ./listmonk --config '' --i18n-dir /listmonk/custom-i18n --static-dir /listmonk/custom-static")
+        .WithHttpEndpoint(port: 8013, targetPort: 9000, name: "http")
+        .WithEnvironment("LISTMONK_app__address", "0.0.0.0:9000")
+        .WithEnvironment("TZ", "Europe/Paris")
+        .WithEnvironment("LISTMONK_db__host", "altered-newsletter-pg")
+        .WithEnvironment("LISTMONK_db__port", "5432")
+        .WithEnvironment("LISTMONK_db__user", "listmonk")
+        .WithEnvironment("LISTMONK_db__password", "altereddev")
+        .WithEnvironment("LISTMONK_db__database", "listmonk")
+        .WithEnvironment("LISTMONK_db__ssl_mode", "disable")
+        .WithEnvironment("LISTMONK_db__max_open", "25")
+        .WithEnvironment("LISTMONK_db__max_idle", "25")
+        .WithEnvironment("LISTMONK_db__max_lifetime", "300s")
+        .WithEnvironment("LISTMONK_ADMIN_USER", "admin")
+        .WithEnvironment("LISTMONK_ADMIN_PASSWORD", "altereddev")
+        .WithVolume("altered-newsletter-uploads", "/listmonk/uploads")
+        .WithBindMount(Path.Combine(newsletterOpsDir, "i18n"), "/listmonk/custom-i18n", isReadOnly: true)
+        .WithBindMount(Path.Combine(newsletterOpsDir, "static"), "/listmonk/custom-static", isReadOnly: true)
+        .WaitFor(newsletterDb)
+        .WithUrl(newsletterPublicUrl, "newsletter");
+
+    var newsletterDbSetup = builder.AddContainer("altered-newsletter-db-setup", "postgres", "17-alpine")
+        .WithEntrypoint("sh")
+        .WithArgs("-c", "for i in $(seq 1 90); do psql -qAtc 'SELECT 1 FROM subscriber_lists LIMIT 1' >/dev/null 2>&1 && break; sleep 2; done; psql -v ON_ERROR_STOP=1 -q -f /sql/public-signup-attribs.sql -f /sql/kc-sync.sql")
+        .WithEnvironment("PGHOST", "altered-newsletter-pg")
+        .WithEnvironment("PGUSER", "listmonk")
+        .WithEnvironment("PGPASSWORD", "altereddev")
+        .WithEnvironment("PGDATABASE", "listmonk")
+        .WithBindMount(Path.Combine(newsletterOpsDir, "sql"), "/sql", isReadOnly: true)
+        .WaitFor(newsletterDb)
+        .WaitFor(newsletter);
+
+    if (builder.Configuration["Newsletter:ListmonkApiToken"] is { Length: > 0 } listmonkApiToken)
+    {
+        var newsletterKcSync = builder.AddDockerfile("altered-newsletter-kc-sync", Path.Combine(newsletterOpsDir, "kc-sync"))
+            .WithEnvironment("PGHOST", "altered-newsletter-pg")
+            .WithEnvironment("PGUSER", "listmonk")
+            .WithEnvironment("PGPASSWORD", "altereddev")
+            .WithEnvironment("PGDATABASE", "listmonk")
+            .WithEnvironment("KEYCLOAK_URL", AuthUrl)
+            .WithEnvironment("KEYCLOAK_REALM", "players")
+            .WithEnvironment("KC_SYNC_CLIENT_ID", "players-readonly-svc")
+            .WithEnvironment("KC_SYNC_CLIENT_SECRET", "dev-players-readonly-svc-secret")
+            .WithEnvironment("LISTMONK_URL", "http://altered-newsletter:9000")
+            .WithEnvironment("LISTMONK_API_USER", "kc-sync")
+            .WithEnvironment("LISTMONK_API_TOKEN", listmonkApiToken)
+            .WithEnvironment("KC_SYNC_LIST_EN", "Newsletter EN")
+            .WithEnvironment("KC_SYNC_LIST_FR", "Newsletter FR")
+            .WithEnvironment("KC_SYNC_INTERVAL", "900")
+            .WithEnvironment("KC_SYNC_MAX_UNSUBSCRIBE", "20")
+            .WithEnvironment("KC_SYNC_DRY_RUN", "true")
+            .WaitFor(newsletterDb)
+            .WaitForCompletion(newsletterDbSetup)
+            .WaitFor(newsletter);
+
+        WithLocalTlsTrust(newsletterKcSync);
+        newsletterKcSync.WithParentRelationship(newsletter.Resource);
+    }
+    else
+    {
+        Console.WriteLine("[altered] newsletter: kc-sync skipped (set Newsletter:ListmonkApiToken in appsettings.Local.json after creating the kc-sync API user in Listmonk).");
+    }
+
+    if (mailpitResource is not null) newsletter.WithReferenceRelationship(mailpitResource);
+    newsletterPg.WithParentRelationship(newsletter.Resource);
+    newsletterDbSetup.WithParentRelationship(newsletter.Resource);
+}
+
+// ===========================================================================
+// dbgate — unified web DB client for all enabled project databases.
+// ===========================================================================
+if (Enabled("auth") || Enabled("decks") || Enabled("deckapi") || Enabled("cardapi") || Enabled("collection")
+    || Enabled("ownership") || Enabled("website") || Enabled("bga") || Enabled("gameapi")
+    || Enabled("draft") || Enabled("access") || Enabled("tumult") || Enabled("newsletter"))
 {
     var dbgateConnections = new List<string>();
     var dbgate = builder.AddContainer("altered-dbgate", "dbgate/dbgate")
         .WithHttpEndpoint(port: 18182, targetPort: 3000, name: "http")
-        .WithVolume("altered-dbgate-data", "/root/.dbgate"); // persist queries/history
+        .WithVolume("altered-dbgate-data", "/root/.dbgate")
+        .WithUrl(tlsEnabled ? "https://dbgate.altered.local.gd/" : "http://localhost:18182/", "dbgate");
 
-    if (Enabled("decks"))
+    void AddPgConnection(string key, string label, string server, string user, string database)
     {
-        dbgateConnections.Add("decks");
-        dbgate.WithEnvironment("LABEL_decks", "decks (postgres)")
-            .WithEnvironment("SERVER_decks", "altered-decks-pg")
-            .WithEnvironment("PORT_decks", "5432")
-            .WithEnvironment("USER_decks", "postgres")
-            .WithEnvironment("PASSWORD_decks", "altereddev")
-            .WithEnvironment("DATABASE_decks", "altered_deck")
-            .WithEnvironment("ENGINE_decks", "postgres@dbgate-plugin-postgres");
+        dbgateConnections.Add(key);
+        dbgate
+            .WithEnvironment($"LABEL_{key}", label)
+            .WithEnvironment($"SERVER_{key}", server)
+            .WithEnvironment($"PORT_{key}", "5432")
+            .WithEnvironment($"USER_{key}", user)
+            .WithEnvironment($"PASSWORD_{key}", "altereddev")
+            .WithEnvironment($"DATABASE_{key}", database)
+            .WithEnvironment($"ENGINE_{key}", "postgres@dbgate-plugin-postgres");
     }
 
-    if (Enabled("deckapi"))
-    {
-        dbgateConnections.Add("deckapi");
-        dbgate.WithEnvironment("LABEL_deckapi", "deckapi (postgres)")
-            .WithEnvironment("SERVER_deckapi", "altered-deckapi-pg")
-            .WithEnvironment("PORT_deckapi", "5432")
-            .WithEnvironment("USER_deckapi", "postgres")
-            .WithEnvironment("PASSWORD_deckapi", "altereddev")
-            .WithEnvironment("DATABASE_deckapi", "deckapi")
-            .WithEnvironment("ENGINE_deckapi", "postgres@dbgate-plugin-postgres");
-    }
-
-    if (Enabled("cardapi"))
-    {
-        dbgateConnections.Add("cardapi");
-        dbgate.WithEnvironment("LABEL_cardapi", "cardapi (postgres)")
-            .WithEnvironment("SERVER_cardapi", "altered-cardapi-pg")
-            .WithEnvironment("PORT_cardapi", "5432")
-            .WithEnvironment("USER_cardapi", "postgres")
-            .WithEnvironment("PASSWORD_cardapi", "altereddev")
-            .WithEnvironment("DATABASE_cardapi", "cardapi")
-            .WithEnvironment("ENGINE_cardapi", "postgres@dbgate-plugin-postgres");
-    }
-
-    if (Enabled("bga"))
-    {
-        dbgateConnections.Add("bga");
-        dbgate.WithEnvironment("LABEL_bga", "bga-api (postgres)")
-            .WithEnvironment("SERVER_bga", "altered-bga-pg")
-            .WithEnvironment("PORT_bga", "5432")
-            .WithEnvironment("USER_bga", "postgres")
-            .WithEnvironment("PASSWORD_bga", "altereddev")
-            .WithEnvironment("DATABASE_bga", "bgadb")
-            .WithEnvironment("ENGINE_bga", "postgres@dbgate-plugin-postgres");
-    }
-
-    if (Enabled("collection"))
-    {
-        dbgateConnections.Add("collection");
-        dbgate.WithEnvironment("LABEL_collection", "collection (postgres)")
-            .WithEnvironment("SERVER_collection", "altered-collection-pg")
-            .WithEnvironment("PORT_collection", "5432")
-            .WithEnvironment("USER_collection", "postgres")
-            .WithEnvironment("PASSWORD_collection", "altereddev")
-            .WithEnvironment("DATABASE_collection", "altered_collection")
-            .WithEnvironment("ENGINE_collection", "postgres@dbgate-plugin-postgres");
-    }
-
-    if (Enabled("ownership"))
-    {
-        dbgateConnections.Add("ownership");
-        dbgate.WithEnvironment("LABEL_ownership", "ownership (postgres)")
-            .WithEnvironment("SERVER_ownership", "altered-ownership-pg")
-            .WithEnvironment("PORT_ownership", "5432")
-            .WithEnvironment("USER_ownership", "postgres")
-            .WithEnvironment("PASSWORD_ownership", "altereddev")
-            .WithEnvironment("DATABASE_ownership", "ownershipdb")
-            .WithEnvironment("ENGINE_ownership", "postgres@dbgate-plugin-postgres");
-    }
+    if (Enabled("auth")) AddPgConnection("auth", "auth / keycloak (postgres 15)", "altered-auth-pg", "keycloak", "keycloak");
+    if (Enabled("decks")) AddPgConnection("decks", "decks (postgres)", "altered-decks-pg", "postgres", "altered_deck");
+    if (Enabled("deckapi")) AddPgConnection("deckapi", "deckapi (postgres)", "altered-deckapi-pg", "postgres", "deckapi");
+    if (Enabled("cardapi")) AddPgConnection("cardapi", "cardapi (postgres)", "altered-cardapi-pg", "postgres", "cardapi");
+    if (Enabled("bga")) AddPgConnection("bga", "bga-api (postgres)", "altered-bga-pg", "postgres", "bgadb");
+    if (Enabled("gameapi")) AddPgConnection("gameapi", "gameapi (postgres)", "altered-gameapi-pg", "gameapi", "gameapi");
+    if (Enabled("collection")) AddPgConnection("collection", "collection (postgres)", "altered-collection-pg", "postgres", "altered_collection");
+    if (Enabled("ownership")) AddPgConnection("ownership", "ownership (postgres)", "altered-ownership-pg", "postgres", "ownershipdb");
+    if (Enabled("draft")) AddPgConnection("draft", "draft (postgres)", "altered-draft-pg", "altered_draft", "altered_draft");
+    if (Enabled("access")) AddPgConnection("access", "access (postgres)", "altered-access-pg", "access", "access");
+    if (Enabled("tumult")) AddPgConnection("tumult", "tumult (postgres)", "altered-tumult-pg", "tumult", "tumult");
+    if (Enabled("newsletter")) AddPgConnection("newsletter", "newsletter (postgres)", "altered-newsletter-pg", "listmonk", "listmonk");
 
     if (Enabled("website"))
     {
         dbgateConnections.Add("website");
-        dbgate.WithEnvironment("LABEL_website", "website (mariadb)")
+        dbgate
+            .WithEnvironment("LABEL_website", "website (mysql 8.0)")
             .WithEnvironment("SERVER_website", "altered-website-db")
             .WithEnvironment("PORT_website", "3306")
             .WithEnvironment("USER_website", "root")
             .WithEnvironment("PASSWORD_website", "root")
             .WithEnvironment("DATABASE_website", "alteredcore")
-            .WithEnvironment("ENGINE_website", "mariadb@dbgate-plugin-mysql");
+            .WithEnvironment("ENGINE_website", "mysql@dbgate-plugin-mysql");
     }
 
-    // DbGate connects to each DB via its own CONNECTIONS env (which Aspire can't
-    // infer), so it has no inferred edges. We deliberately DON'T add reference
-    // relationships to the DB servers: that kept it an isolated node cluttering the
-    // graph. It stays a standalone (root-level) entry in the Resources tab — it's a
-    // cross-cutting tool, not owned by any one app.
-    dbgate
-        .WithEnvironment("CONNECTIONS", string.Join(",", dbgateConnections));
+    dbgate.WithEnvironment("CONNECTIONS", string.Join(",", dbgateConnections));
 }
 
 builder.Build().Run();
@@ -1105,36 +1481,245 @@ builder.Build().Run();
 // Absolute directory containing this apphost.cs file (compile-time path).
 static string AppHostDirectory([CallerFilePath] string path = "") => Path.GetDirectoryName(path)!;
 
-// Best-effort cleanup: remove docker volumes whose name starts with `prefix` except
-// `keep` — i.e. stale node_modules volumes from previous package-lock hashes. Old-hash
-// volumes aren't used by any running container, so removal is safe; any failure (docker
-// not ready, or a volume still in use) is ignored so it never blocks startup.
+// Generates/renews the local dev Root CA, wildcard leaf certificate (*.altered.local.gd),
+// and a combined system + local CA bundle (ca-bundle.crt) using pure .NET crypto (no mkcert/openssl).
+static void EnsureLocalTlsAssets(string tlsDir)
+{
+    Directory.CreateDirectory(tlsDir);
+    var utf8NoBom = new UTF8Encoding(false);
+    var caCertPath = Path.Combine(tlsDir, "ca.crt");
+    var caKeyPath = Path.Combine(tlsDir, "ca.key");
+    var leafCertPath = Path.Combine(tlsDir, "wildcard.crt");
+    var leafKeyPath = Path.Combine(tlsDir, "wildcard.key");
+    var bundlePath = Path.Combine(tlsDir, "ca-bundle.crt");
+
+    var now = DateTimeOffset.UtcNow;
+    var minValidUntil = now.AddDays(30);
+    var regeneratedCa = false;
+
+    X509Certificate2? caCert = null;
+    try
+    {
+        if (File.Exists(caCertPath) && File.Exists(caKeyPath))
+        {
+            var existingCa = X509Certificate2.CreateFromPemFile(caCertPath, caKeyPath);
+            if (existingCa.NotAfter.ToUniversalTime() > minValidUntil.UtcDateTime)
+            {
+                caCert = existingCa;
+            }
+            else
+            {
+                existingCa.Dispose();
+            }
+        }
+    }
+    catch
+    {
+        caCert?.Dispose();
+        caCert = null;
+    }
+
+    if (caCert is null)
+    {
+        using var caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var caReq = new CertificateRequest("CN=Altered Local Dev CA", caKey, HashAlgorithmName.SHA256);
+        caReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        caReq.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign | X509KeyUsageFlags.DigitalSignature, true));
+        caReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(caReq.PublicKey, false));
+
+        using var createdCa = caReq.CreateSelfSigned(now.AddDays(-1), now.AddYears(10));
+        File.WriteAllText(caCertPath, createdCa.ExportCertificatePem().Replace("\r\n", "\n") + "\n", utf8NoBom);
+        File.WriteAllText(caKeyPath, caKey.ExportPkcs8PrivateKeyPem().Replace("\r\n", "\n") + "\n", utf8NoBom);
+        caCert = X509Certificate2.CreateFromPemFile(caCertPath, caKeyPath);
+        regeneratedCa = true;
+        Console.WriteLine($"[altered] tls: generated local Root CA at {caCertPath}");
+    }
+
+    using var _caScope = caCert;
+    var needLeaf = regeneratedCa || !File.Exists(leafCertPath) || !File.Exists(leafKeyPath);
+    if (!needLeaf)
+    {
+        try
+        {
+            using var existingLeaf = X509Certificate2.CreateFromPemFile(leafCertPath, leafKeyPath);
+            if (existingLeaf.NotAfter.ToUniversalTime() <= minValidUntil.UtcDateTime)
+            {
+                needLeaf = true;
+            }
+        }
+        catch
+        {
+            needLeaf = true;
+        }
+    }
+
+    if (needLeaf)
+    {
+        using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var leafReq = new CertificateRequest("CN=*.altered.local.gd", leafKey, HashAlgorithmName.SHA256);
+        leafReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        leafReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        leafReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
+        leafReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(leafReq.PublicKey, false));
+        leafReq.CertificateExtensions.Add(
+            X509AuthorityKeyIdentifierExtension.CreateFromCertificate(caCert, includeKeyIdentifier: true, includeIssuerAndSerial: false));
+
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("*.altered.local.gd");
+        san.AddDnsName("altered.local.gd");
+        san.AddDnsName("localhost");
+        san.AddDnsName("*.dev.localhost");
+        san.AddIpAddress(IPAddress.Loopback);
+        leafReq.CertificateExtensions.Add(san.Build());
+
+        var serial = RandomNumberGenerator.GetBytes(16);
+        serial[0] = (byte)((serial[0] & 0x7F) | 0x01);
+        var leafNotAfter = now.AddDays(825);
+        if (leafNotAfter > caCert.NotAfter.ToUniversalTime())
+        {
+            leafNotAfter = caCert.NotAfter.ToUniversalTime();
+        }
+
+        using var leafCert = leafReq.Create(caCert, now.AddDays(-1), leafNotAfter, serial);
+        File.WriteAllText(leafCertPath, leafCert.ExportCertificatePem().Replace("\r\n", "\n") + "\n", utf8NoBom);
+        File.WriteAllText(leafKeyPath, leafKey.ExportPkcs8PrivateKeyPem().Replace("\r\n", "\n") + "\n", utf8NoBom);
+        Console.WriteLine($"[altered] tls: generated wildcard cert at {leafCertPath}");
+    }
+
+    var caPem = File.ReadAllText(caCertPath).Replace("\r\n", "\n").Trim();
+    var needBundle = regeneratedCa || !File.Exists(bundlePath);
+    if (!needBundle)
+    {
+        var existingBundle = File.ReadAllText(bundlePath);
+        needBundle = existingBundle.Length < 10_000 || !existingBundle.Contains(caPem, StringComparison.Ordinal);
+    }
+
+    if (needBundle)
+    {
+        var systemRoots = ExtractSystemCaBundle();
+        var combined = systemRoots.Replace("\r\n", "\n").TrimEnd() + "\n\n" + caPem + "\n";
+        File.WriteAllText(bundlePath, combined, utf8NoBom);
+        Console.WriteLine($"[altered] tls: wrote combined CA bundle at {bundlePath} ({combined.Length} bytes)");
+    }
+}
+
+// Extracts system root CAs from an already-pulled image (note: postgres:17.6 and node:22-slim do not ship
+// /etc/ssl/certs/ca-certificates.crt). Falls back to pulling alpine:latest on a clean host.
+static string ExtractSystemCaBundle()
+{
+    string[] localCandidates =
+    [
+        "dunglas/frankenphp:1-php8.5",
+        "php:8.4-cli",
+        "rust:1.100-bookworm",
+        "mcr.microsoft.com/dotnet/aspnet:11.0",
+        "alpine:latest",
+    ];
+
+    foreach (var image in localCandidates)
+    {
+        var (inspectCode, _) = RunCommand("docker", "image", "inspect", image);
+        if (inspectCode != 0) continue;
+
+        var (catCode, bundle) = RunCommand("docker", "run", "--rm", "--entrypoint", "cat", image, "/etc/ssl/certs/ca-certificates.crt");
+        if (catCode == 0 && bundle.Length > 10_000 && bundle.Contains("BEGIN CERTIFICATE", StringComparison.Ordinal))
+        {
+            Console.WriteLine($"[altered] tls: extracted system CA roots from local image {image}");
+            return bundle;
+        }
+    }
+
+    var (fallbackCode, fallbackBundle) = RunCommand("docker", "run", "--rm", "--entrypoint", "cat", "alpine:latest", "/etc/ssl/certs/ca-certificates.crt");
+    if (fallbackCode == 0 && fallbackBundle.Length > 10_000 && fallbackBundle.Contains("BEGIN CERTIFICATE", StringComparison.Ordinal))
+    {
+        Console.WriteLine("[altered] tls: extracted system CA roots from alpine:latest");
+        return fallbackBundle;
+    }
+
+    throw new InvalidOperationException(
+        "Failed to extract system CA bundle via Docker (needed so containers trust both public HTTPS and the local CA). Ensure Docker is running, or set Tls:Enabled=false.");
+}
+
+static (int ExitCode, string StdOut) RunCommand(string fileName, params string[] args)
+{
+    var psi = new ProcessStartInfo(fileName)
+    {
+        UseShellExecute = false,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+    };
+    foreach (var arg in args) psi.ArgumentList.Add(arg);
+    using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {fileName}.");
+    var stdout = proc.StandardOutput.ReadToEnd();
+    _ = proc.StandardError.ReadToEnd();
+    proc.WaitForExit();
+    return (proc.ExitCode, stdout);
+}
+
+// Resolves SearchApi with legacy uniques-search-api fallback so existing checkouts/configs keep working.
+string SearchApiRepo() =>
+    TryConfiguredRepo("SearchApi")
+    ?? TryConfiguredRepo("uniques-search-api")
+    ?? TryLocalRepo("SearchApi")
+    ?? TryLocalRepo("uniques-search-api")
+    ?? Repo("SearchApi");
+
+// Returns a hashed Linux named volume for a package-lock.json and prunes stale volumes with the same prefix.
+static string LockfileVolume(string volumePrefix, string lockfilePath)
+{
+    var tag = File.Exists(lockfilePath)
+        ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(lockfilePath)))[..8].ToLowerInvariant()
+        : "default";
+    var volume = $"{volumePrefix}{tag}";
+    PruneStaleVolumes(volumePrefix, keep: volume);
+    return volume;
+}
+
+// Runs a database admin seed action with bounded retries so transient startup races do not fail bootstrap.
+static async Task SeedAdminWithRetryAsync(
+    string label,
+    Func<CancellationToken, Task> executeAsync,
+    CancellationToken ct,
+    int maxAttempts = 10)
+{
+    for (var attempt = 1; attempt <= maxAttempts; attempt++)
+    {
+        try
+        {
+            await executeAsync(ct);
+            Console.WriteLine($"[altered] {label} admin seed applied.");
+            return;
+        }
+        catch (Exception ex)
+        {
+            if (attempt == maxAttempts)
+            {
+                var suffix = maxAttempts == 1 ? "" : $" after {maxAttempts} attempts";
+                Console.WriteLine($"[altered] {label} admin seed FAILED{suffix} ({ex.Message}).");
+                return;
+            }
+            Console.WriteLine($"[altered] {label} admin seed attempt {attempt}/{maxAttempts} failed ({ex.Message}); retrying in 3s...");
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+        }
+    }
+}
+
+// Best-effort cleanup: remove docker volumes whose name starts with `prefix` except `keep`.
 static void PruneStaleVolumes(string prefix, string keep)
 {
     try
     {
-        using var list = Process.Start(new ProcessStartInfo("docker", $"volume ls -q --filter name={prefix}")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        });
-        if (list is null) return;
-        var names = list.StandardOutput.ReadToEnd();
-        list.WaitForExit();
+        var (listCode, names) = RunCommand("docker", "volume", "ls", "-q", "--filter", $"name={prefix}");
+        if (listCode != 0) return;
         foreach (var name in names.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (name == keep || !name.StartsWith(prefix)) continue;
+            if (name == keep || !name.StartsWith(prefix, StringComparison.Ordinal)) continue;
             try
             {
-                using var rm = Process.Start(new ProcessStartInfo("docker", $"volume rm {name}")
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                });
-                rm?.WaitForExit();
-                if (rm?.ExitCode == 0) Console.WriteLine($"[altered] pruned stale node_modules volume {name}");
+                var (rmCode, _) = RunCommand("docker", "volume", "rm", name);
+                if (rmCode == 0) Console.WriteLine($"[altered] pruned stale node_modules volume {name}");
             }
             catch { /* in use or already gone — ignore */ }
         }
@@ -1142,25 +1727,23 @@ static void PruneStaleVolumes(string prefix, string keep)
     catch { /* docker unavailable — ignore */ }
 }
 
-// A presentational-only initial snapshot that keeps a resource OUT of the dashboard
-// (graph + table) without changing its behaviour — used for the dev DB passwords and
-// the auto-created database nodes. Aspire updates snapshots with record `with`
-// expressions, so IsHidden set here persists through the resource lifecycle.
+// Presentational-only snapshot that hides internal parameters/DB nodes from the Aspire dashboard graph.
 static CustomResourceSnapshot Hidden(string resourceType) =>
     new() { ResourceType = resourceType, Properties = [], IsHidden = true };
 
-// Resolve a repo path (RepoPaths:<name> first), cloning it from GitHub if the local checkout is missing.
-// Clones are FULL (all branches, full history) so the checkout is a normal working
-// repo you can switch branches in, pull, and open PRs from.
-string Repo(string name)
+string? TryConfiguredRepo(string name)
 {
-    // A checkout outside ReposDirectory: RepoPaths:<name> in appsettings.Local.json.
     if (builder.Configuration[$"RepoPaths:{name}"] is { Length: > 0 } custom)
     {
         if (!Directory.Exists(custom)) throw new InvalidOperationException($"RepoPaths:{name} '{custom}' does not exist.");
         return custom;
     }
 
+    return null;
+}
+
+string? TryLocalRepo(string name)
+{
     var path = Path.Combine(reposDir, name);
     if (Directory.Exists(path))
     {
@@ -1168,6 +1751,18 @@ string Repo(string name)
         return path;
     }
 
+    return null;
+}
+
+// Resolve a repo path (RepoPaths:<name> first), cloning it from GitHub if the local checkout is missing.
+string Repo(string name)
+{
+    if ((TryConfiguredRepo(name) ?? TryLocalRepo(name)) is { } existing)
+    {
+        return existing;
+    }
+
+    var path = Path.Combine(reposDir, name);
     if (!repoUrls.TryGetValue(name, out var url))
     {
         throw new InvalidOperationException($"Unknown repo '{name}' and no local checkout at {path}.");
@@ -1184,11 +1779,6 @@ string Repo(string name)
     return path;
 }
 
-// Earlier versions of this AppHost cloned with `--depth 1`, which also implies
-// `--single-branch`: one branch, no history. Convert such a checkout into a normal
-// clone once — widen the fetch refspec to every branch, then fetch the full history.
-// Only shallow repos are touched (anything you cloned yourself is left alone), and a
-// failure (offline, auth…) is just a warning: the checkout still works as-is.
 void UnshallowIfNeeded(string name, string path)
 {
     var (code, output) = Git(path, "rev-parse", "--is-shallow-repository");
@@ -1214,8 +1804,6 @@ void UnshallowIfNeeded(string name, string path)
     }
 }
 
-// Run git with an argument list (no shell quoting issues), returning exit code + stdout.
-// stderr is left attached to the console so clone/fetch progress stays visible.
 static (int ExitCode, string StdOut) Git(string workingDirectory, params string[] args)
 {
     var psi = new ProcessStartInfo("git")
